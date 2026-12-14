@@ -1,5 +1,6 @@
 //! The `build` command: lock the workspace, check the platform, run
-//! pre-flight, then execute the plan with interrupt handling.
+//! pre-flight, open the state database, then run the plan with interrupt
+//! handling.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -14,26 +15,33 @@ use crate::exec::env::process_env;
 use crate::exec::linux::prepare_process;
 use crate::exec::{CancelToken, Timeouts};
 use crate::exit_code;
-use crate::fsops::Root;
+use crate::fingerprint::ToolCache;
+use crate::fsops::{OutputIds, Root};
 use crate::lock::{LockError, LockMode, WorkspaceLock};
+use crate::path::WorkspacePath;
 use crate::platform;
-use crate::preflight;
+use crate::preflight::{self, SourceProblem};
 use crate::project::Project;
 use crate::render::command_line;
 use crate::scheduler::{
     self, ActionStatus, BuildOptions, BuildPlan, BuildReport, Event, PreparedAction, ProcessWorker,
-    Reporter, TaskContext, TaskResult,
+    Reporter, TaskContext, TaskResult, ToolProblem,
 };
+use crate::state::{Access, Store, StoreError};
 use crate::statedir::{LogsDir, StateDir};
 
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
     pub targets: Vec<String>,
-    /// Concurrent actions; `None` means the available parallelism.
+    /// Concurrent tasks; `None` means the available parallelism.
     pub jobs: Option<usize>,
     pub keep_going: bool,
     pub verbose: bool,
     pub timeouts: Timeouts,
+    /// Targets (actions or aliases) to run whatever their records say.
+    pub force: Vec<String>,
+    /// Run every action of the closure.
+    pub force_all: bool,
 }
 
 /// A failure before any action ran, with its exit code.
@@ -50,6 +58,68 @@ fn config(message: impl ToString) -> BuildError {
     }
 }
 
+fn store_error(e: StoreError) -> BuildError {
+    match e {
+        StoreError::SchemaVersion { .. } => config(e),
+        other => BuildError {
+            code: exit_code::BUILD_FAILED,
+            message: other.to_string(),
+        },
+    }
+}
+
+/// Marks the actions named by `--force` (or all, with `--force-all`).
+/// Every forced action must be part of the build.
+pub fn apply_force(
+    project: &Project,
+    plan: &mut BuildPlan,
+    force: &[String],
+    force_all: bool,
+) -> Result<(), BuildError> {
+    if force_all {
+        for action in &mut plan.actions {
+            action.forced = true;
+        }
+    }
+    let forced = project
+        .manifest()
+        .resolve_targets(force.iter().map(String::as_str))
+        .map_err(|e| config(format!("--force: {e}")))?;
+    for id in forced {
+        let i = plan
+            .index_of(&id)
+            .ok_or_else(|| config(format!("--force {id}: not part of this build")))?;
+        plan.actions[i].forced = true;
+    }
+    Ok(())
+}
+
+/// Formats pre-flight problems; `None` when there are none.
+pub fn preflight_message(
+    source_problems: &[SourceProblem],
+    tool_problems: &[ToolProblem],
+) -> Option<String> {
+    let count = source_problems.len() + tool_problems.len();
+    if count == 0 {
+        return None;
+    }
+    let mut message = format!(
+        "pre-flight failed: {count} problem{} found; nothing was run",
+        if count == 1 { "" } else { "s" }
+    );
+    for problem in source_problems {
+        let _ = write!(
+            message,
+            "\n  {}: source {}: {}",
+            problem.action, problem.path, problem.error
+        );
+    }
+    for problem in tool_problems {
+        let _ = write!(message, "\n  {problem}");
+    }
+    Some(message)
+}
+
 /// Runs the build and returns the process exit code. Progress goes to
 /// stdout; errors that stop the build before it starts are returned.
 pub fn run(dir: &Path, request: &BuildRequest) -> Result<i32, BuildError> {
@@ -57,6 +127,8 @@ pub fn run(dir: &Path, request: &BuildRequest) -> Result<i32, BuildError> {
     let closure = project.closure(&request.targets).map_err(config)?;
     let root = Root::open(project.root()).map_err(config)?;
     let state = StateDir::create(&root).map_err(config)?;
+    // Declared before the store, so it is released after the store's
+    // connection is closed.
     let _lock = WorkspaceLock::acquire(&state, LockMode::Exclusive).map_err(|e| match e {
         LockError::Busy => BuildError {
             code: exit_code::BUSY,
@@ -68,47 +140,55 @@ pub fn run(dir: &Path, request: &BuildRequest) -> Result<i32, BuildError> {
 
     // Pre-flight: every problem is reported and nothing runs.
     let source_problems = preflight::check_sources(&root, &project, &closure).map_err(config)?;
-    let plan = BuildPlan::prepare(&project, &closure, process_env);
-    let tool_problems = plan.as_ref().err().cloned().unwrap_or_default();
-    if !source_problems.is_empty() || !tool_problems.is_empty() {
-        let count = source_problems.len() + tool_problems.len();
-        let mut message = format!(
-            "pre-flight failed: {count} problem{} found; nothing was run",
-            if count == 1 { "" } else { "s" }
-        );
-        for problem in &source_problems {
-            let _ = write!(
-                message,
-                "\n  {}: source {}: {}",
-                problem.action, problem.path, problem.error
-            );
-        }
-        for problem in &tool_problems {
-            let _ = write!(message, "\n  {problem}");
-        }
+    let mut plan = BuildPlan::prepare(&project, &closure, process_env);
+    if let Some(message) = preflight_message(&source_problems, &plan.tool_problems()) {
         return Err(BuildError {
             code: exit_code::BUILD_FAILED,
             message,
         });
     }
-    let plan = plan.expect("tool problems were reported");
+    apply_force(&project, &mut plan, &request.force, request.force_all)?;
     if plan.is_empty() {
         print(b"nothing to build\n");
         return Ok(exit_code::SUCCESS);
     }
+    let output_ids = preflight::output_ids(&root, &project).map_err(config)?;
+    let mut store = Store::open(&root, &state, Access::ReadWrite)
+        .map_err(store_error)?
+        .expect("a read-write store is created when missing");
+    store.begin_build().map_err(store_error)?;
     let logs = state.logs().map_err(config)?;
     let jobs = request.jobs.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     });
-    let report = execute(&plan, &root, &logs, jobs, request)?;
+    let tools = ToolCache::default();
+    let env = Environment {
+        root: &root,
+        logs: &logs,
+        output_roots: &project.manifest().output_roots,
+        output_ids: &output_ids,
+        tools: &tools,
+    };
+    let report = execute(&plan, &env, &mut store, jobs, request)?;
+    for error in &report.errors {
+        let _ = writeln!(std::io::stderr(), "error: {error}");
+    }
     print_summary(&plan, &report);
     Ok(report.exit_code())
 }
 
+struct Environment<'a> {
+    root: &'a Root,
+    logs: &'a LogsDir,
+    output_roots: &'a [WorkspacePath],
+    output_ids: &'a OutputIds,
+    tools: &'a ToolCache,
+}
+
 fn execute(
     plan: &BuildPlan,
-    root: &Root,
-    logs: &LogsDir,
+    env: &Environment<'_>,
+    store: &mut Store,
     jobs: usize,
     request: &BuildRequest,
 ) -> Result<BuildReport, BuildError> {
@@ -132,10 +212,13 @@ fn execute(
     let worker = ProcessWorker {
         plan,
         ctx: TaskContext {
-            root,
-            logs,
+            root: env.root,
+            logs: env.logs,
             cancel: &cancel,
             timeouts: request.timeouts,
+            output_roots: env.output_roots,
+            output_ids: env.output_ids,
+            tools: env.tools,
         },
     };
     let options = BuildOptions {
@@ -148,6 +231,7 @@ fn execute(
     let report = scheduler::run(
         plan,
         &worker,
+        store,
         &cancel,
         options,
         &sender,
@@ -171,9 +255,13 @@ struct TerminalReporter {
 }
 
 impl Reporter for TerminalReporter {
-    fn started(&mut self, action: &PreparedAction) {
+    fn started(&mut self, action: &PreparedAction, reasons: &[String]) {
         if self.verbose {
-            print(format!("start   {}: {}\n", action.id, command_line(&action.argv)).as_bytes());
+            let mut line = format!("start   {}: {}\n", action.id, command_line(&action.argv));
+            for reason in reasons {
+                let _ = writeln!(line, "  because: {reason}");
+            }
+            print(line.as_bytes());
         }
     }
 
@@ -184,6 +272,9 @@ impl Reporter for TerminalReporter {
         done: usize,
         total: usize,
     ) {
+        if result.status == ActionStatus::UpToDate && !self.verbose {
+            return;
+        }
         print(&finished_block(action, result, done, total, self.verbose));
     }
 
@@ -212,8 +303,11 @@ pub fn finished_block(
 ) -> Vec<u8> {
     let mut block = String::new();
     let time = seconds(result.duration);
-    let failed = !matches!(result.status, ActionStatus::Succeeded);
+    let failed = !result.status.is_success();
     let _ = match &result.status {
+        ActionStatus::UpToDate => {
+            writeln!(block, "[{done}/{total}] up to date {}", action.id)
+        }
         ActionStatus::Succeeded => {
             writeln!(block, "[{done}/{total}] ok        {} ({time})", action.id)
         }
@@ -252,6 +346,11 @@ pub fn finished_block(
     } else if failed && output.total > 0 {
         let _ = writeln!(tail, "  log: {log}");
     }
+    if result.status == ActionStatus::UpToDate {
+        for note in &result.reasons {
+            let _ = writeln!(tail, "  note: {note}");
+        }
+    }
     for note in &result.notes {
         let _ = writeln!(tail, "  note: {note}");
     }
@@ -266,16 +365,21 @@ fn seconds(d: Duration) -> String {
     format!("{:.2}s", d.as_secs_f64())
 }
 
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
 fn print_summary(plan: &BuildPlan, report: &BuildReport) {
     let failed = report.count(|s| matches!(s, ActionStatus::Failed(_)));
     let skipped = report.count(|s| matches!(s, ActionStatus::Skipped));
     let not_started = report.count(|s| matches!(s, ActionStatus::NotStarted));
     let cancelled = report.count(|s| matches!(s, ActionStatus::Cancelled));
     let succeeded = report.count(|s| matches!(s, ActionStatus::Succeeded));
+    let up_to_date = report.count(|s| matches!(s, ActionStatus::UpToDate));
     let mut line = if report.succeeded() {
         format!(
-            "build succeeded: {succeeded} action{} run",
-            if succeeded == 1 { "" } else { "s" }
+            "build succeeded: {} run, {up_to_date} up to date",
+            plural(succeeded, "action")
         )
     } else {
         let verdict = if report.interrupted.is_some() {
@@ -287,6 +391,7 @@ fn print_summary(plan: &BuildPlan, report: &BuildReport) {
         };
         let mut parts = vec![format!("{succeeded} succeeded")];
         for (n, label) in [
+            (up_to_date, "up to date"),
             (failed, "failed"),
             (cancelled, "cancelled"),
             (skipped, "skipped"),

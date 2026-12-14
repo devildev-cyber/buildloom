@@ -62,6 +62,37 @@ impl Workspace {
             .unwrap()
     }
 
+    /// The independent reader: whether `action` has a record.
+    fn has_record(&self, action: &str) -> bool {
+        let db = rusqlite::Connection::open_with_flags(
+            self.join(".buildloom/state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT count(*) FROM records WHERE action_id = ?1",
+            [action],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    /// The independent reader: `action`'s outcome in the last build.
+    fn outcome(&self, action: &str) -> Option<String> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.join(".buildloom/state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT outcome FROM last_build WHERE action_id = ?1",
+            [action],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
     fn log(&self, action: &str) -> String {
         fs::read_to_string(self.join(&format!(".buildloom/logs/{action}.log"))).unwrap()
     }
@@ -439,6 +470,11 @@ outputs = ["build/c"]
     );
     assert!(ws.join("build/b").exists());
     assert!(!ws.join("build/c").exists());
+    // The independent reader: B is recorded, A and C are not.
+    assert!(ws.has_record("b_slow"));
+    assert!(!ws.has_record("a_fail") && !ws.has_record("c_later"));
+    assert_eq!(ws.outcome("b_slow").as_deref(), Some("succeeded"));
+    assert_eq!(ws.outcome("c_later").as_deref(), Some("not_started"));
 }
 
 #[test]
@@ -597,6 +633,8 @@ outputs = []
     assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
     let pid = wait_for_pid(&ws.join("bg.pid"));
     assert!(!process_alive(pid), "background process {pid} survived");
+    assert!(!ws.has_record("a"));
+    assert_eq!(ws.outcome("a").as_deref(), Some("failed"));
 }
 
 // PS2: the late output of a lingering child never appears.
@@ -632,6 +670,7 @@ outputs = ["build/out"]
     assert_exit(&output, 1);
     std::thread::sleep(Duration::from_millis(500));
     assert!(!ws.join("build/out").exists());
+    assert!(!ws.has_record("a"));
 }
 
 /// Peak RSS of a finished child, in KiB, via wait4.
@@ -756,6 +795,8 @@ fn ps6_interrupt_kills_action_ignoring_term() {
     assert!(stderr(&output).contains("SIGINT: stopping running actions"));
     assert_group_gone(leader);
     assert!(!ws.join("build/a").exists());
+    assert!(!ws.has_record("a"));
+    assert_eq!(ws.outcome("a").as_deref(), Some("cancelled"));
 }
 
 // PS6 with SIGTERM and a second interrupt that skips the grace period.

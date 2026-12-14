@@ -100,6 +100,11 @@ pub struct EntryInfo {
     pub size: u64,
     pub mode: u16,
     pub mount_id: Option<u64>,
+    /// Modification time (seconds, nanoseconds).
+    pub mtime: (i64, u32),
+    /// Status change time (seconds, nanoseconds). Changes on every write,
+    /// even one that restores the previous contents and mtime.
+    pub ctime: (i64, u32),
 }
 
 impl EntryInfo {
@@ -116,6 +121,8 @@ impl EntryInfo {
             size: st.stx_size,
             mode: st.stx_mode,
             mount_id: has_mount_id.then_some(st.stx_mnt_id),
+            mtime: (st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec),
+            ctime: (st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec),
         }
     }
 

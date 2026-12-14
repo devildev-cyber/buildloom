@@ -7,9 +7,13 @@
 compile_error!("BuildLoom supports Linux only");
 
 pub mod build;
+pub mod decide;
 pub mod exec;
+pub mod explain;
+pub mod fingerprint;
 pub mod fsops;
 pub mod graph;
+pub mod identity;
 pub mod lock;
 pub mod manifest;
 pub mod path;
@@ -18,6 +22,7 @@ pub mod preflight;
 pub mod project;
 pub mod render;
 pub mod scheduler;
+pub mod state;
 pub mod statedir;
 
 /// Process exit codes shared by every command.

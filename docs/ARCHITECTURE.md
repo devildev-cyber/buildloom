@@ -537,7 +537,7 @@ The coordinator is the only writer.
 | 10 | **Record transaction** (stamped and output-producing actions only): insert the record and set `last_build(A, 'succeeded')`. **COMMIT** | Infrastructure failure: the outputs are left unrecorded and the build aborts |
 | 11 | A is `Succeeded`, and its consumers become eligible | — |
 
-Always-run actions skip the record deletion in step 2 and the record insertion in step 10.
+Always-run actions skip the record insertion in step 10. Step 2 deletes the record for them too: an action that was stamped under an earlier definition may still have one.
 
 ---
 
@@ -639,7 +639,7 @@ They sit behind a `ProcessControl` trait and are unit-tested with a scripted fak
 
 ### 12.2 Stop vs. keep going
 
-- **Default:** after the first action failure, nothing new is queued. Actions that are already running complete normally and are recorded if they succeed.
+- **Default:** after the first action failure, nothing new is queued. Actions that are already running complete normally and are recorded if they succeed. An action whose evaluation completes after the failure was processed is not executed (`NotStarted`); nothing is written for it but its outcome.
 - **`--keep-going`:** everything that is not downstream of a failure continues.
 
 ### 12.3 Cancellation
@@ -687,6 +687,9 @@ buildloom [-C DIR] inspect [TARGET]
 buildloom [-C DIR] clean   [TARGETS…] [--deps] [--state] [-n]
 ```
 
+- `build -n` prints the `explain` verdicts for the build's closure, taking `--force` and `--force-all` into account, and runs nothing.
+- `--force TARGET…` accepts actions and aliases; each must be part of the build's closure (exit 2 otherwise).
+
 Exit codes: 0 success, 1 build failure, 2 configuration or usage error, 3 busy, 130 SIGINT, 143 SIGTERM.
 
 ---
@@ -727,12 +730,17 @@ src/
   project.rs         loading a workspace: manifest + graph, aggregated diagnostics
   preflight.rs       source checks over a closure
   exec/              one action: tool resolution, environment, spawn, ProcessControl, supervision, log sink, cancellation
-  scheduler/         build plan, per-action output lifecycle, coordinator
+  identity.rs        action definition and key (golden vectors)
+  fingerprint.rs     file fingerprints, generated-file and tool observation
+  decide.rs          rebuild reasons (pure)
+  state.rs           state.db: schema, exclusive-ownership checks around the SQLite open, transactions
+  scheduler/         build plan, evaluate/execute tasks (output lifecycle, mutation check), coordinator and commit protocol
   build.rs           the build command: lock, platform checks, pre-flight, signals, terminal output
+  explain.rs         explain verdicts, explain --last, the state part of inspect
   render.rs          graph and inspect output
 ```
 
-Modules added as the roadmap progresses: `identity`, `fingerprint`, `decide`, `state/`, `clean`.
+Modules added as the roadmap progresses: `clean`.
 
 Layering:
 

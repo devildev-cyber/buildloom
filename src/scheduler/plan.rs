@@ -1,15 +1,16 @@
 //! The build plan: every action of the requested closure, prepared before
-//! anything runs (resolved tool, effective environment, dependencies and
-//! scheduling priority).
+//! anything runs (identity, resolved tool, effective environment,
+//! dependencies and scheduling priority).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::exec::env::effective_env;
-use crate::exec::tool::{self, ToolError};
+use crate::exec::tool::{self, ResolvedTool, ToolError};
 use crate::graph::NodeIx;
-use crate::manifest::{Action, ActionId};
+use crate::identity::{ActionKey, Definition};
+use crate::manifest::ActionId;
 use crate::path::WorkspacePath;
 use crate::project::Project;
 
@@ -21,24 +22,35 @@ pub enum Program {
     /// A tool produced by another action of the build; it is resolved when
     /// the action starts, after its producer has run.
     Generated(WorkspacePath),
+    /// Could not be resolved; the action cannot run.
+    Unresolved(ToolError),
+}
+
+/// A declared input and, for a generated input, the plan index of its
+/// producer (always a data predecessor in the plan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanInput {
+    pub path: WorkspacePath,
+    pub producer: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PreparedAction {
     pub id: ActionId,
     pub program: Program,
+    /// The external tool to fingerprint (best effort). `None` for a
+    /// workspace tool, which is a declared input.
+    pub tool: Option<ResolvedTool>,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub inputs: Vec<PlanInput>,
     pub outputs: Vec<WorkspacePath>,
-}
-
-impl PreparedAction {
-    pub fn path_var(&self) -> Option<&str> {
-        self.env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_str())
-    }
+    pub definition: Definition,
+    pub key: ActionKey,
+    /// No outputs and not stamped: runs on every build, never recorded.
+    pub always_run: bool,
+    /// Forced by `--force` or `--force-all`.
+    pub forced: bool,
 }
 
 /// An `argv[0]` that cannot be resolved at pre-flight.
@@ -68,39 +80,48 @@ pub struct BuildPlan {
 
 impl BuildPlan {
     /// Prepares `closure` (in topological order). `lookup` reads BuildLoom's
-    /// own environment for `pass_env`.
+    /// own environment for `pass_env`. Actions whose tool cannot be
+    /// resolved are kept, with [`Program::Unresolved`].
     pub fn prepare(
         project: &Project,
         closure: &[NodeIx],
         lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, Vec<ToolProblem>> {
+    ) -> Self {
         let manifest = project.manifest();
         let graph = project.graph();
         let index: HashMap<NodeIx, usize> =
             closure.iter().enumerate().map(|(i, &n)| (n, i)).collect();
         let mut actions = Vec::with_capacity(closure.len());
-        let mut problems = Vec::new();
         for &node in closure {
             let action = manifest
                 .action(graph.id(node))
                 .expect("graph nodes are actions");
             let env = effective_env(manifest, action, &lookup);
-            match program_of(project, action, &env, project.root()) {
-                Ok(program) => actions.push(PreparedAction {
-                    id: action.id.clone(),
-                    program,
-                    argv: action.argv.clone(),
-                    env: env.into_iter().collect(),
-                    outputs: action.outputs.clone(),
-                }),
-                Err(error) => problems.push(ToolProblem {
-                    action: action.id.clone(),
-                    error,
-                }),
-            }
-        }
-        if !problems.is_empty() {
-            return Err(problems);
+            let definition = Definition::of(action, &env);
+            let (program, tool) = program_of(project, &action.argv[0], &env);
+            let inputs = action
+                .declared_inputs()
+                .map(|(_, path)| PlanInput {
+                    path: path.clone(),
+                    producer: manifest
+                        .producer_of(path)
+                        .and_then(|id| graph.node(id))
+                        .map(|n| index[&n]),
+                })
+                .collect();
+            actions.push(PreparedAction {
+                id: action.id.clone(),
+                program,
+                tool,
+                argv: action.argv.clone(),
+                env: env.into_iter().collect(),
+                inputs,
+                outputs: action.outputs.clone(),
+                key: definition.key(),
+                definition,
+                always_run: action.is_always_run(),
+                forced: false,
+            });
         }
         let mut dependencies = vec![Vec::new(); closure.len()];
         let mut dependents = vec![Vec::new(); closure.len()];
@@ -119,12 +140,26 @@ impl BuildPlan {
                 priority[i] = longest + 1;
             }
         }
-        Ok(Self {
+        Self {
             actions,
             dependencies,
             dependents,
             priority,
-        })
+        }
+    }
+
+    /// Every action whose tool could not be resolved.
+    pub fn tool_problems(&self) -> Vec<ToolProblem> {
+        self.actions
+            .iter()
+            .filter_map(|a| match &a.program {
+                Program::Unresolved(error) => Some(ToolProblem {
+                    action: a.id.clone(),
+                    error: error.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -134,22 +169,27 @@ impl BuildPlan {
     pub fn is_empty(&self) -> bool {
         self.actions.is_empty()
     }
+
+    pub fn index_of(&self, id: &ActionId) -> Option<usize> {
+        self.actions.iter().position(|a| &a.id == id)
+    }
 }
 
 fn program_of(
     project: &Project,
-    action: &Action,
-    env: &BTreeMap<String, String>,
-    root: &Path,
-) -> Result<Program, ToolError> {
-    let argv0 = &action.argv[0];
+    argv0: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> (Program, Option<ResolvedTool>) {
     if !argv0.starts_with('/')
         && argv0.contains('/')
         && let Ok(path) = WorkspacePath::parse(argv0)
         && project.manifest().output_root_of(&path).is_some()
     {
-        return Ok(Program::Generated(path));
+        return (Program::Generated(path), None);
     }
-    tool::resolve(argv0, env.get("PATH").map(String::as_str), root)
-        .map(|t| Program::Resolved(t.path))
+    match tool::resolve(argv0, env.get("PATH").map(String::as_str), project.root()) {
+        Ok(tool) if tool.in_workspace => (Program::Resolved(tool.path), None),
+        Ok(tool) => (Program::Resolved(tool.path.clone()), Some(tool)),
+        Err(error) => (Program::Unresolved(error), None),
+    }
 }

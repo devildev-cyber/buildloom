@@ -11,10 +11,13 @@ name = "buildloom"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["event", "fs", "pipe", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 signal-hook = "0.4"
 thiserror = "2"
 toml = "1"

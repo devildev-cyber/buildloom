@@ -4,9 +4,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use buildloom::build::{self, BuildRequest};
+use buildloom::build::{self, BuildError, BuildRequest};
 use buildloom::exec::Timeouts;
 use buildloom::exit_code;
+use buildloom::explain::{self, ExplainRequest};
 use buildloom::project::Project;
 use buildloom::render;
 
@@ -46,9 +47,26 @@ enum Command {
         /// Keep running actions that do not depend on a failed one.
         #[arg(short = 'k', long)]
         keep_going: bool,
-        /// Print each command as it starts.
+        /// Print each command as it starts, with why it runs.
         #[arg(short = 'v', long)]
         verbose: bool,
+        /// Run these targets even if they are up to date.
+        #[arg(long, value_name = "TARGET", num_args = 1..)]
+        force: Vec<String>,
+        /// Run every action of the build, even if it is up to date.
+        #[arg(long)]
+        force_all: bool,
+        /// Show what would run, like `explain`, without running anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
+    /// Show whether each action would run, and why.
+    Explain {
+        /// Targets to explain with their dependencies (default: workspace.default).
+        targets: Vec<String>,
+        /// Show the outcome of each action in the last build instead.
+        #[arg(long)]
+        last: bool,
     },
 }
 
@@ -65,14 +83,28 @@ fn main() -> ExitCode {
         jobs,
         keep_going,
         verbose,
+        force,
+        force_all,
+        dry_run,
     } = cli.command
     {
+        if dry_run {
+            let request = ExplainRequest {
+                targets,
+                force,
+                force_all,
+                last: false,
+            };
+            return finish(explain::run(&cli.directory, &request));
+        }
         let request = BuildRequest {
             targets,
             jobs: jobs.map(|j| j as usize),
             keep_going,
             verbose,
             timeouts: Timeouts::default(),
+            force,
+            force_all,
         };
         let code = match build::run(&cli.directory, &request) {
             Ok(code) => code,
@@ -83,21 +115,36 @@ fn main() -> ExitCode {
         };
         return ExitCode::from(code as u8);
     }
-    match run(cli) {
+    if let Command::Explain { targets, last } = cli.command {
+        let request = ExplainRequest {
+            targets,
+            last,
+            ..ExplainRequest::default()
+        };
+        return finish(explain::run(&cli.directory, &request));
+    }
+    finish(run(cli))
+}
+
+fn finish(result: Result<String, BuildError>) -> ExitCode {
+    match result {
         Ok(output) => {
             // A closed stdout (for example `| head`) is not an error.
             let _ = std::io::stdout().write_all(output.as_bytes());
             ExitCode::SUCCESS
         }
-        Err((code, message)) => {
-            let _ = writeln!(std::io::stderr(), "error: {message}");
-            ExitCode::from(code as u8)
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "error: {}", error.message);
+            ExitCode::from(error.code as u8)
         }
     }
 }
 
-fn run(cli: Cli) -> Result<String, (i32, String)> {
-    let config_error = |message: String| (exit_code::CONFIGURATION, message);
+fn run(cli: Cli) -> Result<String, BuildError> {
+    let config_error = |message: String| BuildError {
+        code: exit_code::CONFIGURATION,
+        message,
+    };
     let project = Project::load(&cli.directory).map_err(|e| config_error(e.to_string()))?;
     match cli.command {
         Command::Graph { targets, format } => {
@@ -110,8 +157,11 @@ fn run(cli: Cli) -> Result<String, (i32, String)> {
             })
         }
         Command::Inspect { target: None } => Ok(render::target_list(&project)),
-        Command::Inspect { target: Some(name) } => render::inspect_target(&project, &name)
-            .ok_or_else(|| config_error(format!("unknown target {name:?}"))),
-        Command::Build { .. } => unreachable!("handled in main"),
+        Command::Inspect { target: Some(name) } => {
+            let definition = render::inspect_target(&project, &name)
+                .ok_or_else(|| config_error(format!("unknown target {name:?}")))?;
+            Ok(definition + &explain::inspect_state(&project, &name)?)
+        }
+        Command::Build { .. } | Command::Explain { .. } => unreachable!("handled in main"),
     }
 }

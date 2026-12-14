@@ -23,6 +23,11 @@ pub enum ToolError {
         resolved.display()
     )]
     InsideWorkspace { argv0: String, resolved: PathBuf },
+    #[error(
+        "{argv0}: resolves to {}, which is not valid UTF-8; tool paths are recorded as text",
+        resolved.display()
+    )]
+    NonUtf8Path { argv0: String, resolved: PathBuf },
 }
 
 /// A resolved `argv[0]`.
@@ -100,6 +105,14 @@ fn outside_workspace(argv0: &str, path: PathBuf, root: &Path) -> Result<Resolved
     let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
     if is_under(&path, root) || canonical.starts_with(root) {
         return Err(ToolError::InsideWorkspace {
+            argv0: argv0.to_owned(),
+            resolved: canonical,
+        });
+    }
+    // The canonical path is stored in the record as text: two different
+    // non-UTF-8 paths must never be recorded as the same tool.
+    if path.to_str().is_none() || canonical.to_str().is_none() {
+        return Err(ToolError::NonUtf8Path {
             argv0: argv0.to_owned(),
             resolved: canonical,
         });
@@ -245,5 +258,26 @@ mod tests {
             err.to_string(),
             "no-such-tool-xyz: not found in PATH /nonexistent"
         );
+    }
+
+    // The tool row stores the canonical path as text, so a tool reached
+    // through a non-UTF-8 path is refused rather than recorded lossily.
+    #[test]
+    fn is22_non_utf8_canonical_path_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_ws, root, _tools, bin) = dirs();
+        let odd = bin.join(std::ffi::OsStr::from_bytes(b"dir-\xff"));
+        executable(&odd.join("cc"));
+        std::os::unix::fs::symlink(odd.join("cc"), bin.join("cc")).unwrap();
+        let path = bin.display().to_string();
+        assert!(matches!(
+            resolve("cc", Some(&path), &root),
+            Err(ToolError::NonUtf8Path { .. })
+        ));
+        let absolute = bin.join("cc");
+        assert!(matches!(
+            resolve(absolute.to_str().unwrap(), None, &root),
+            Err(ToolError::NonUtf8Path { .. })
+        ));
     }
 }

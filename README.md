@@ -14,17 +14,39 @@ produces byte-identical output, downstream actions are not rebuilt.
 
 BuildLoom is under active development. It validates manifests in full,
 builds the action graph, checks the workspace against its filesystem safety
-rules, and executes builds with process supervision. Incremental state (and
-with it skipping up-to-date actions), `explain` and `clean` are in progress:
-for now `build` runs every action of the requested targets.
-See [docs/ROADMAP.md](docs/ROADMAP.md).
+rules, executes builds with process supervision, and records every
+successful action so that later builds run only what changed. `clean` is in
+progress. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Command | Status |
 |---|---|
-| `buildloom build [TARGETS…] [-j N] [-k] [-v]` | Available; runs every selected action (no up-to-date checks yet) |
+| `buildloom build [TARGETS…] [-j N] [-k] [-v] [--force TARGET…] [--force-all] [-n]` | Available |
+| `buildloom explain [TARGETS…] [--last]` | Available |
 | `buildloom graph [TARGETS…] [--format text\|dot]` | Available |
-| `buildloom inspect [TARGET]` | Available (definitions) |
-| `buildloom explain`, `clean` | In development |
+| `buildloom inspect [TARGET]` | Available |
+| `buildloom clean` | In development |
+
+### When an action runs
+
+An action runs when at least one of these holds; `build -v` and `explain`
+name every reason that applies:
+
+- it has no record of a previous successful run, or it has no outputs and
+  is not stamped (it then runs on every build);
+- its definition changed: command, effective environment, declared inputs
+  or outputs, or `stamp`;
+- the contents or executable bit of an input differ from its record;
+- the command found through `PATH` (or named by an absolute path) differs
+  from its record. This checks only that one file, not what it loads;
+- an output is missing, is not a regular file, has other hard links, or
+  differs from its record;
+- it was named with `--force`, or `--force-all` was given.
+
+A consumer compares its generated inputs with its own record, not with
+whether their producer ran: a producer that regenerates identical bytes
+does not make its consumers run. `explain` shows such inputs as *pending*
+while their producer will or may still run, together with how the file on
+disk compares with the consumer's record.
 
 ### How `build` runs actions
 
@@ -33,9 +55,13 @@ See [docs/ROADMAP.md](docs/ROADMAP.md).
 - Each action runs in its own process group with a cleared environment
   (only `pass_env`, `[env]` and the target's `env`), stdin from
   `/dev/null`, and the workspace root as working directory.
-- Declared outputs are removed before the action starts and must exist as
-  regular files when it exits successfully. Outputs of a failed action are
-  removed.
+- Before an action runs, its old record is deleted in a committed
+  transaction. Its declared outputs are then removed, and they must exist
+  as regular files with a single link when it exits successfully. Inputs
+  are hashed again after it exits; if one changed meanwhile, the action
+  fails. Outputs of a failed action are removed.
+- A new record is committed only after all of that succeeds, and only then
+  do dependent actions start. State lives in `.buildloom/state.db`.
 - An action fails if any of its processes are still running after the
   command exits; they are terminated (SIGTERM, then SIGKILL after 3 s).
 - Output goes to `.buildloom/logs/<target>.log`; the terminal shows up to
@@ -88,7 +114,16 @@ ops_o
 $ buildloom build -j4
 [1/2] ok        gen_ops (0.01s)
 [2/2] ok        ops_o (0.12s)
-build succeeded: 2 actions run
+build succeeded: 2 actions run, 0 up to date
+$ buildloom build
+build succeeded: 0 actions run, 2 up to date
+$ echo '# comment' >> schema/ops.def
+$ buildloom explain
+gen_ops: will run
+  because: source changed: schema/ops.def
+ops_o: may run
+  pending: build/gen/ops.h from gen_ops (currently matches this action's record), which may run first
+2 actions: 1 will run, 1 may run
 ```
 
 ## Development
