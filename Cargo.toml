@@ -1,0 +1,24 @@
+[package]
+name = "buildloom"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Incremental build execution engine for multi-component C/C++ workspaces"
+publish = false
+
+[[bin]]
+name = "buildloom"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rustix = { version = "1", features = ["fs", "process", "system"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+proptest = "1"
+tempfile = "3"
