@@ -12,8 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-rustix = { version = "1", features = ["fs", "process", "system"] }
+libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "pipe", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
+signal-hook = "0.4"
 thiserror = "2"
 toml = "1"
 

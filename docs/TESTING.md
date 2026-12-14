@@ -18,7 +18,9 @@
 | Manifest validation | `tests/manifest_validation.rs` | At least one failing manifest per rule V1–V12, O1–O4 and AL1/AL2/AL5, plus valid manifests |
 | Filesystem contract | `tests/fs_contract.rs` | Real symlinks, hard links, FIFOs and mounts against `fsops`, `statedir` and `preflight` |
 | CLI | `tests/cli.rs` | `graph` and `inspect` output, exit codes, diagnostics |
-| Execution, state, explain | (added with those subsystems) | See the regression catalogue |
+| Supervision model | `src/exec/fake.rs` | The supervisor against a scripted `ProcessControl` with simulated time: call ordering, timeouts, cancellation |
+| Execution | `tests/build.rs` | `buildloom build` against real processes: supervision, scheduling, failure policy, interrupts, locking, output checks |
+| State, explain | (added with those subsystems) | See the regression catalogue |
 | End-to-end, differential | (added with the example workspace) | Incremental vs. clean builds at the same path; `-j1` vs. `-jN` |
 
 ## Regression catalogue
@@ -47,6 +49,35 @@ Each case has a stable ID. The ID appears in the name of the test that implement
 | PS16 | Fake `ProcessControl`: neither the leader nor a member dies after SIGKILL | Fails with `Unkillable` after the kill timeout. Every `waitid` call used `WNOHANG`. The leader is never reaped. The supervisor returns |
 | PS17 | Fake `ProcessControl`: the pre-seal scan misses a member that a post-seal scan finds | The drain is not declared from the pre-seal scan; the outcome is `Failed(LingeringProcesses)` |
 | PS18 | Fake `ProcessControl`: a member disappears between two post-seal scans | The drain is declared only after two consecutive empty scans |
+
+Notes on how these are checked:
+
+- PS4 measures the peak RSS of the BuildLoom process with `wait4` (`ru_maxrss`), and requires it to stay under 32 MiB for 64 MiB of output.
+- PS6–PS8 send the signal to the BuildLoom process and then check, by scanning `/proc`, that the action's process group is empty.
+- PS9 and PS12 also have a scripted counterpart in `src/exec/fake.rs`. PS16 can only be tested there, because a process that survives SIGKILL cannot be created on demand.
+- PS13 and the "no record" parts of PS1, PS3 and PS6 use the independent reader once persistent state exists. Until then, the tests check the action's status and outputs.
+
+### Execution and scheduling
+
+| ID | Setup | Expected |
+|---|---|---|
+| SC1 | Six independent actions that log their start and end to a journal, with `-j2` and then `-j6` | Never more than 2 at once in the first run; 6 at once in the second |
+| SC2 | A data edge, and a chain of order edges, with `-j8` | Each action starts only after its predecessors have finished |
+| SC3 | A chain of three actions and one independent action whose name sorts first, with `-j1` | The head of the chain starts first (longest chain first) |
+| SC4 | `-k`: A fails; B depends on A's output; C is ordered after A; D is independent | D runs; B and C are skipped; exit 1 |
+| SC5 | A failing action that writes one output, while a stale copy of another output exists | Both output paths are absent afterwards |
+| SC6 | Exit 0 without the output; an output with a second hard link; an output that is a symlink | `OutputNotProduced`, `OutputHardLinked`, `OutputNotRegularFile`. The discard removes the link itself; the symlink's target and the other hard link are untouched |
+| SC7 | A directory at an output path | The action fails before it is spawned, and the directory is untouched |
+| SC8 | `.buildloom/logs/<action>.log` is a hard link to a workspace file | The build aborts as an infrastructure failure; the other file is unchanged |
+| SC9 | The lock is held by another open file description (shared or exclusive), or by a running build | Exit 3, "workspace is busy". The lock file keeps its inode across builds |
+| SC10 | A missing source and an unresolvable tool in the same closure | Both are reported; nothing runs; exit 1 |
+| SC11 | An action dumps its environment and reads stdin, with an extra variable set in BuildLoom's environment | Only `pass_env`, `[env]` and the target's `env` are present; stdin is empty |
+| SC12 | An action runs a tool that another action of the same build produces | The tool is resolved when the action starts, after its producer has run |
+| SC13 | A bare command whose `PATH` passes through a workspace directory (empty, relative or absolute entry, or an external entry that is a symlink into the workspace); an absolute `argv[0]` inside the workspace, directly or through a symlink | Refused at pre-flight (`PathEntryInWorkspace`, `ToolInsideWorkspace`); nothing runs. An entry after the match is harmless |
+| SC14 | Coordinator with a gated worker: an action's verified success is released after an interrupt was processed, and, separately, before it | After: `Cancelled`, outputs discarded, exit 130. Before: `Succeeded`, and only the sibling still running is cancelled |
+| SC15 | An infrastructure failure (`Unkillable`) while a sibling runs with `-k`; a log write error alongside a non-zero exit | The build aborts: the sibling's later success is cancelled and discarded, nothing new starts, exit 1. The log error is reported and aborts even though the command also failed |
+| SC16 | `/proc` scanning over a synthetic directory: a vanished entry, an unreadable `stat`, an unparsable `stat`, a missing `/proc` | Only the vanished entry is skipped; the others fail the scan |
+| SC17 | `pidfd_open` fails after the spawn (injected) | The returned process is killed and supervised to completion: leader reaped, group empty |
 
 ### Filesystem contract
 
@@ -116,6 +147,8 @@ cargo test --all-targets
 
 Some filesystem tests depend on the host:
 
-- **FS17(b)** needs an existing bind mount, found in `/proc/self/mountinfo`.
+- **FS17(b)** and **FS24** (bind-mount case) need an existing same-device mount, found in `/proc/self/mountinfo`.
+
+The process tests in `tests/build.rs` take about six seconds, mostly spent in the grace and pipe deadlines they exercise.
 
 If the host cannot provide the condition, the test prints a `SKIPPED:` line to stderr explaining why. Rust's test harness has no "skipped" status, so run with `-- --nocapture` to see these lines.

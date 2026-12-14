@@ -397,6 +397,7 @@ A file fingerprint is `{ blake3(content), size, executable_bit }`, computed from
 
 - **Workspace tools** (for example `build/tools/genops`) are declared inputs and are tracked like any other input.
 - **Resolution.** A bare `argv[0]` is looked up in the action's effective `PATH` with `execvp` semantics: the first match that is an executable regular file wins. An absolute `argv[0]` is used as written. If either fails at pre-flight, the result is `ToolNotFound`.
+- **Only declared inputs run from the workspace.** A tool found through `PATH` or named by an absolute path must lie outside the workspace, both as written and after resolving symlinks (`ToolInsideWorkspace`). A `PATH` search may not pass through the workspace either: an empty or relative entry (relative to the action's working directory, the root), or an absolute entry under the root, that comes before the match is refused (`PathEntryInWorkspace`). Otherwise a generated file could be executed without a data edge to its producer, or a search could find a different file once a build has generated one. Workspace tools are named by their workspace path and declared as inputs (V8).
 - **Spawning.** BuildLoom spawns the **resolved path** and sets `arg0` to the original `argv[0]`.
 - **Fingerprint.**
   - The resolved path is canonicalized (`/usr/bin/cc → … → x86_64-linux-gnu-gcc-13`), and the target file is hashed.
@@ -561,7 +562,9 @@ If anything fails, everything is reported, nothing runs, and the exit code is 1.
 **Spawning:**
 
 - The resolved tool is spawned with `arg0` preserved, a cleared environment (`env_clear()`) plus the effective environment, and the workspace root as working directory.
+- Everything that can fail is prepared before the spawn: the pipe, its non-blocking read end, the log file.
 - Immediately after spawn, BuildLoom calls `pidfd_open(pid)`. There is no race, because BuildLoom is the parent and has not yet waited.
+- If `pidfd_open` fails, the child is not abandoned. BuildLoom kills its group with SIGKILL and supervises it to completion through `waitid` on the PID (which stays reserved, since the leader is not reaped before the drain), polling instead of waiting on the pidfd. The action then fails as an infrastructure failure.
 
 ### 11.3 Supervision
 
@@ -575,7 +578,7 @@ One supervision loop runs per running action. **No call in the loop blocks witho
    - At most 1 MiB per action is kept in memory for the terminal.
 2. **Leader exit.** When the pidfd becomes readable, `waitid(P_PIDFD, …, WEXITED | WNOWAIT | WNOHANG)` reads the exit status **without reaping**. The leader stays a zombie, so its PID, and with it the group ID, cannot be reused. Every later `killpg` is therefore safe.
 3. **Seal and drain.**
-   - A `/proc` scan for live group members serves **only to classify the outcome**. It is never proof that the group has drained: `/proc` enumeration is not atomic, so a process that forks and exits during the scan can be missed.
+   - A `/proc` scan for live group members serves **only to classify the outcome**. A process that exits during the scan makes its `stat` read fail with `ENOENT` or `ESRCH`, and is skipped. Any other read error, or a `stat` line that cannot be parsed, fails the scan: a failed scan never counts as empty, so it can only delay the drain until the kill timeout. It is never proof that the group has drained: `/proc` enumeration is not atomic, so a process that forks and exits during the scan can be missed.
    - If the scan finds members, BuildLoom runs the termination sequence (§11.4), which ends with SIGKILL.
    - If the scan finds no members, BuildLoom still **seals** the group with `killpg(pgid, SIGKILL)`.
    - After the seal, the membership can only shrink. A fork with a pending group-wide SIGKILL fails, and under A3 nothing else joins the group.
@@ -612,8 +615,12 @@ They sit behind a `ProcessControl` trait and are unit-tested with a scripted fak
 ### 11.5 Coordinator
 
 - The coordinator owns the graph state, the database, the decisions and the commit protocol.
-- Workers (`--jobs N`, default `available_parallelism`) run `Evaluate` and `Execute` tasks.
+- Workers (`--jobs N`, default `available_parallelism`) run `Evaluate` and `Execute` tasks. Each running task has its own thread, so at most `jobs` supervision loops run at once.
+- Ready actions start in order of the longest chain of actions that depends on them (ties by name), so long critical paths start early.
+- Task completions and interrupts arrive on **one channel**, so the coordinator handles them in the order they happened. A dedicated thread turns SIGINT and SIGTERM into channel messages; the coordinator then signals every supervisor through a cancellation eventfd (and a second one for a forced cancellation).
+- An action's output is shown on the terminal as one block when it finishes, so the output of parallel actions never interleaves.
 - BuildLoom's own terminal output ignores `EPIPE`.
+- At startup, SIGCHLD is reset to its default disposition. An inherited `SIG_IGN` would make the kernel reap children automatically, freeing the leader's PID while its group may still be signalled.
 
 ---
 
@@ -627,7 +634,7 @@ They sit behind a `ProcessControl` trait and are unit-tested with a scripted fak
 | Busy | The lock is held | untouched | untouched | — | — | 3 |
 | Pre-flight | Missing or aliased source, unresolvable tool | untouched | untouched | — | — | 1 |
 | Action failure | Non-zero exit, signal, spawn or clear failure, lingering processes, held pipe, output checks, mutation, mid-build alias, vanished generated input | none | discarded | finish; recorded if they succeed | `Skipped(DependencyFailed)`, for both data and order successors | 1 |
-| Infrastructure | Database commit failure, I/O error in `.buildloom`, `Unkillable` | none | untouched, or left unrecorded | terminated, not recorded | not started | 1 |
+| Infrastructure | Database commit failure, I/O error in `.buildloom` (including a log write error, whatever the command's own outcome), a failed supervision call (`poll`, `waitid`, a `/proc` scan, `kill`), failed `pidfd_open`, `Unkillable` | none | untouched, or left unrecorded | terminated, not recorded | not started | 1 |
 | Interrupted | SIGINT or SIGTERM | none for actions that were running | discarded for those | terminated | not started | 130 / 143 |
 
 ### 12.2 Stop vs. keep going
@@ -639,6 +646,8 @@ They sit behind a `ProcessControl` trait and are unit-tested with a scripted fak
 
 1. A signal moves the coordinator into `Cancelling`. Completion messages that arrived earlier are processed normally.
 2. Every action that is still running is `Cancelled`, whatever its eventual exit status, and goes through the termination sequence.
+   - **The completion boundary is owned by the coordinator.** An action's outcome is decided when the coordinator processes its completion message, not when the worker finishes. A worker that verified its outputs reports a *pending* success; if cancellation took effect before the coordinator processes that message, the action is `Cancelled` and its outputs are discarded. The record commit happens only on this path, after the check, so a record can never be written for an action that was still pending completion when cancellation began.
+   - An infrastructure abort takes effect the same way: running siblings are cancelled, and their later completions are treated as above.
 3. The outputs of cancelled actions are discarded once each of them reaches COMPLETE (or `Unkillable`).
 4. The exit code is 130 or 143. The interrupt code takes precedence.
 
@@ -711,15 +720,19 @@ src/
   path.rs            WorkspacePath and lexical rules
   fsops.rs           root handle, no-follow traversal on one mount, clear/unlink/mkdir, source and output observation
   platform.rs        FC1 probes (kernel version, mount-ID support, case sensitivity)
-  statedir.rs        .buildloom handling: creation, known files, symlink refusal
+  statedir.rs        .buildloom handling: creation, known files, logs, exclusive-ownership checks
+  lock.rs            workspace flock
   manifest/          raw (serde) → desugar (rules) → validate → model
   graph.rs           action graph, closure, cycle paths, topological order
   project.rs         loading a workspace: manifest + graph, aggregated diagnostics
   preflight.rs       source checks over a closure
+  exec/              one action: tool resolution, environment, spawn, ProcessControl, supervision, log sink, cancellation
+  scheduler/         build plan, per-action output lifecycle, coordinator
+  build.rs           the build command: lock, platform checks, pre-flight, signals, terminal output
   render.rs          graph and inspect output
 ```
 
-Modules added as the roadmap progresses: `identity`, `fingerprint`, `decide`, `state/`, `exec/`, `scheduler`, `clean`, `lock`.
+Modules added as the roadmap progresses: `identity`, `fingerprint`, `decide`, `state/`, `clean`.
 
 Layering:
 

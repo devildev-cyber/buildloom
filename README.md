@@ -12,16 +12,41 @@ produces byte-identical output, downstream actions are not rebuilt.
 
 ## Status
 
-BuildLoom is under active development. Today it validates manifests in full,
-builds the action graph, and checks the workspace against its filesystem
-safety rules. Execution, incremental state and `explain` are in progress.
+BuildLoom is under active development. It validates manifests in full,
+builds the action graph, checks the workspace against its filesystem safety
+rules, and executes builds with process supervision. Incremental state (and
+with it skipping up-to-date actions), `explain` and `clean` are in progress:
+for now `build` runs every action of the requested targets.
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Command | Status |
 |---|---|
+| `buildloom build [TARGETS…] [-j N] [-k] [-v]` | Available; runs every selected action (no up-to-date checks yet) |
 | `buildloom graph [TARGETS…] [--format text\|dot]` | Available |
 | `buildloom inspect [TARGET]` | Available (definitions) |
-| `buildloom build`, `explain`, `clean` | In development |
+| `buildloom explain`, `clean` | In development |
+
+### How `build` runs actions
+
+- Every source input is checked before anything runs, and every
+  `argv[0]` is resolved; all problems are reported together.
+- Each action runs in its own process group with a cleared environment
+  (only `pass_env`, `[env]` and the target's `env`), stdin from
+  `/dev/null`, and the workspace root as working directory.
+- Declared outputs are removed before the action starts and must exist as
+  regular files when it exits successfully. Outputs of a failed action are
+  removed.
+- An action fails if any of its processes are still running after the
+  command exits; they are terminated (SIGTERM, then SIGKILL after 3 s).
+- Output goes to `.buildloom/logs/<target>.log`; the terminal shows up to
+  1 MiB per action, one action at a time.
+- After the first failure no new actions start (`-k` keeps going with
+  actions that do not depend on the failure). Ctrl-C terminates running
+  actions; a second Ctrl-C kills them immediately.
+- Only one `build` runs per workspace at a time.
+
+Exit codes: 0 success, 1 build failure, 2 configuration or usage error,
+3 workspace busy, 130 interrupted (SIGINT), 143 terminated (SIGTERM).
 
 ## Requirements
 
@@ -60,6 +85,10 @@ $ buildloom graph
 gen_ops
 ops_o
   <- gen_ops  (input build/gen/ops.h)
+$ buildloom build -j4
+[1/2] ok        gen_ops (0.01s)
+[2/2] ok        ops_o (0.12s)
+build succeeded: 2 actions run
 ```
 
 ## Development

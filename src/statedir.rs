@@ -157,6 +157,62 @@ pub(crate) fn check_exclusive(fd: BorrowedFd<'_>, path: &str) -> Result<(), Stat
     Ok(())
 }
 
+/// Name of the per-action log directory inside `.buildloom`.
+pub const LOGS_DIR_NAME: &str = "logs";
+
+fn rename_path(error: &mut StateDirError, new: String) {
+    match error {
+        StateDirError::Symlink { path }
+        | StateDirError::NotADirectory { path }
+        | StateDirError::MountBoundary { path }
+        | StateDirError::NotRegularFile { path, .. }
+        | StateDirError::HardLinked { path, .. }
+        | StateDirError::ForeignOwner { path, .. }
+        | StateDirError::Io { path, .. } => *path = new,
+    }
+}
+
+/// `.buildloom/logs`, holding one log file per action.
+#[derive(Debug)]
+pub struct LogsDir {
+    fd: OwnedFd,
+}
+
+impl LogsDir {
+    /// The log path of an action, relative to the workspace root.
+    pub fn display_path(name: &str) -> String {
+        format!("{STATE_DIR_NAME}/{LOGS_DIR_NAME}/{name}.log")
+    }
+
+    /// Opens `<name>.log` for writing, creating it with mode 0600. The file
+    /// must be exclusively ours ([`check_exclusive`]); only then is it
+    /// truncated. `name` is a target name, which validation restricts to
+    /// `[A-Za-z0-9_][A-Za-z0-9_.-]*`.
+    pub fn create_log(&self, name: &str) -> Result<File, StateDirError> {
+        debug_assert!(!name.starts_with('.') && !name.contains('/'));
+        let file_name = format!("{name}.log");
+        let path = Self::display_path(name);
+        let fd = open_beneath(
+            self.fd.as_fd(),
+            &file_name,
+            OFlags::WRONLY | OFlags::CREATE,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| {
+            let mut error = map_open_error(self.fd.as_fd(), &file_name, None, e);
+            rename_path(&mut error, path.clone());
+            error
+        })?;
+        check_exclusive(fd.as_fd(), &path)?;
+        rustix::fs::ftruncate(&fd, 0).map_err(|e| StateDirError::Io {
+            path,
+            op: "truncate",
+            source: e.into(),
+        })?;
+        Ok(File::from(fd))
+    }
+}
+
 #[derive(Debug)]
 pub struct StateDir {
     fd: OwnedFd,
@@ -215,6 +271,34 @@ impl StateDir {
             .map_err(|e| map_open_error(self.fd(), file.name(), Some(file), e))?;
         check_exclusive(fd.as_fd(), &shown(Some(file)))?;
         Ok(File::from(fd))
+    }
+
+    /// Opens `.buildloom/logs`, creating it with mode 0700 if needed. A
+    /// symlink at that name is refused.
+    pub fn logs(&self) -> Result<LogsDir, StateDirError> {
+        let path = format!("{STATE_DIR_NAME}/{LOGS_DIR_NAME}");
+        match mkdirat(self.fd(), LOGS_DIR_NAME, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => {
+                return Err(StateDirError::Io {
+                    path,
+                    op: "mkdir",
+                    source: e.into(),
+                });
+            }
+        }
+        let fd = open_beneath(
+            self.fd(),
+            LOGS_DIR_NAME,
+            OFlags::DIRECTORY | OFlags::RDONLY,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            let mut error = map_open_error(self.fd(), LOGS_DIR_NAME, None, e);
+            rename_path(&mut error, path);
+            error
+        })?;
+        Ok(LogsDir { fd })
     }
 
     /// Removes a known state file if it exists. Symlinks and other
