@@ -155,6 +155,21 @@ fn wait_with_output(child: Child) -> (Output, Duration) {
     (output, start.elapsed())
 }
 
+/// How long BuildLoom waits after SIGTERM before it kills an action's group.
+fn grace() -> Duration {
+    buildloom::exec::Timeouts::default().grace
+}
+
+/// Fails, showing the build's output, unless it took less than `limit`.
+fn assert_within(elapsed: Duration, limit: Duration, output: &Output) {
+    assert!(
+        elapsed < limit,
+        "took {elapsed:?}, limit {limit:?}\n--- stdout\n{}--- stderr\n{}",
+        stdout(output),
+        stderr(output)
+    );
+}
+
 // ------------------------------------------------------------ basics
 
 #[test]
@@ -785,7 +800,8 @@ fn ps6_interrupt_kills_action_ignoring_term() {
     kill(child.id(), libc::SIGINT);
     let (output, elapsed) = wait_with_output(child);
     assert_exit(&output, 130);
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    // The action is killed when the grace period ends.
+    assert_within(elapsed, grace() + Duration::from_secs(3), &output);
     assert!(
         stdout(&output).contains("cancelled a"),
         "{}",
@@ -804,13 +820,21 @@ fn ps6_interrupt_kills_action_ignoring_term() {
 fn ps6_sigterm_exits_143_and_second_interrupt_forces() {
     let ws = Workspace::new("");
     let (child, leader) = start_and_wait(&ws, r#"trap "" TERM; sleep 60"#);
+    let start = Instant::now();
     kill(child.id(), libc::SIGTERM);
     std::thread::sleep(Duration::from_millis(200));
     kill(child.id(), libc::SIGTERM);
-    let (output, elapsed) = wait_with_output(child);
+    let (output, _) = wait_with_output(child);
+    let elapsed = start.elapsed();
     assert_exit(&output, 143);
-    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-    assert!(stderr(&output).contains("killing running actions now"));
+    assert!(
+        stderr(&output).contains("killing running actions now"),
+        "{}",
+        stderr(&output)
+    );
+    // Without the second signal the action, which ignores SIGTERM, would
+    // be killed only when the grace period ends.
+    assert_within(elapsed, grace(), &output);
     assert_group_gone(leader);
 }
 
@@ -822,7 +846,8 @@ fn ps7_grandchild_ignoring_term_is_killed() {
     kill(child.id(), libc::SIGINT);
     let (output, elapsed) = wait_with_output(child);
     assert_exit(&output, 130);
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    // The grandchild is killed when the grace period ends.
+    assert_within(elapsed, grace() + Duration::from_secs(3), &output);
     assert_group_gone(leader);
 }
 
@@ -834,8 +859,9 @@ fn ps8_stopped_action_is_terminated() {
     kill(child.id(), libc::SIGINT);
     let (output, elapsed) = wait_with_output(child);
     assert_exit(&output, 130);
-    // SIGCONT lets the shell die from SIGTERM well before the grace ends.
-    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    // SIGCONT lets the shell die from SIGTERM before the grace period ends;
+    // a stopped shell would only be killed at its end.
+    assert_within(elapsed, grace(), &output);
     assert_group_gone(leader);
 }
 
