@@ -505,7 +505,7 @@ When definite reasons and pending inputs coexist, the verdict is `WillRun`, with
 
 ### 10.1 Schema
 
-`.buildloom/state.db` uses WAL mode with `synchronous=FULL`, and its schema version is checked through `user_version`. On a version mismatch, BuildLoom refuses to run and suggests `clean --state`.
+`.buildloom/state.db` uses WAL mode with `synchronous=FULL`, and its schema version is checked through `user_version`. On a version mismatch, BuildLoom refuses to run (exit 2) and suggests `clean --state`, which removes the database without reading it.
 
 ```sql
 records(action_id TEXT PRIMARY KEY, action_key BLOB NOT NULL, definition TEXT NOT NULL,
@@ -667,28 +667,32 @@ They sit behind a `ProcessControl` trait and are unit-tested with a scripted fak
 
 ## 14. `clean`
 
-- `clean <targets…> [--deps]` deletes the outputs and records of those targets.
+- `clean <targets…>` deletes the outputs and records of those targets (aliases expand to their actions); `--deps` adds every dependency of the targets.
 - `clean` with no arguments deletes:
   - every declared output;
-  - every `owned_outputs` path under a current output root;
-  - every record and the `last_build` table.
-- `clean --state` also removes `state.db`, its WAL and SHM files, and `logs/`. It closes its own connection first, and it does not remove `lock`.
-- Every deletion goes through `fsops`, and `-n` deletes nothing.
+  - every `owned_outputs` path under a current output root (outputs of targets that have since been removed from the manifest);
+  - every record and the whole `last_build` table.
+- **Order.** Records are deleted first, in one committed transaction; files afterwards. An interrupted `clean` therefore leaves actions without records, which the next build runs again. Deleted paths are then removed from `owned_outputs`.
+- Empty directories above deleted paths are removed bottom-up, never an output root itself (§5.7).
+- Anything else under the output roots is **foreign**: a full `clean` lists it and leaves it in place. An output path holding a directory or other non-file is left in place too; `clean` then exits with 1.
+- `clean --state` (whole workspace only) also removes `state.db`, its WAL and SHM files, and the `logs/<action>.log` files, then `logs/` if it is empty. It closes its own connection first, and it does not remove `lock`.
+- `clean` takes the lock exclusively and runs the FC1 checks; `clean -n` takes it shared, deletes nothing, creates nothing, and lists what it would delete.
+- Every deletion goes through `fsops` or `statedir`.
 
 ---
 
 ## 15. CLI
 
 ```
-buildloom [-C DIR] build   [TARGETS…] [-j N] [-k|--keep-going] [--force TARGET…] [--force-all] [-v] [-n]
+buildloom [-C DIR] build   [TARGETS…] [-j N] [-k|--keep-going] [--force TARGET]… [--force-all] [-v] [-n]
 buildloom [-C DIR] explain [TARGETS…] [--last]
 buildloom [-C DIR] graph   [TARGETS…] [--format text|dot]
 buildloom [-C DIR] inspect [TARGET]
-buildloom [-C DIR] clean   [TARGETS…] [--deps] [--state] [-n]
+buildloom [-C DIR] clean   [TARGETS…] [--deps] [--state] [-n] [-v]
 ```
 
 - `build -n` prints the `explain` verdicts for the build's closure, taking `--force` and `--force-all` into account, and runs nothing.
-- `--force TARGET…` accepts actions and aliases; each must be part of the build's closure (exit 2 otherwise).
+- `--force TARGET` may be repeated, and accepts actions and aliases; each must be part of the build's closure (exit 2 otherwise).
 
 Exit codes: 0 success, 1 build failure, 2 configuration or usage error, 3 busy, 130 SIGINT, 143 SIGTERM.
 
@@ -737,10 +741,10 @@ src/
   scheduler/         build plan, evaluate/execute tasks (output lifecycle, mutation check), coordinator and commit protocol
   build.rs           the build command: lock, platform checks, pre-flight, signals, terminal output
   explain.rs         explain verdicts, explain --last, the state part of inspect
+  clean.rs           the clean command
   render.rs          graph and inspect output
+examples/calc/       example C workspace: code generation, static and shared libraries, executables, stamped tests
 ```
-
-Modules added as the roadmap progresses: `clean`.
 
 Layering:
 

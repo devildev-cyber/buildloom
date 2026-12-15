@@ -277,6 +277,20 @@ pub fn scan_process_group(pgid: u32) -> io::Result<Vec<u32>> {
 /// parsed, is an error: the group cannot be classified, so the caller must
 /// not take the result as "empty".
 pub(crate) fn scan_process_group_in(proc: &Path, pgid: u32) -> io::Result<Vec<u32>> {
+    scan_with(proc, pgid, |path| std::fs::read(path))
+}
+
+/// How often a stat line that cannot be parsed is read again before it is
+/// treated as an error.
+const STAT_ATTEMPTS: usize = 3;
+
+/// [`scan_process_group_in`] with the stat reader as a parameter, so tests
+/// can model a process that exits between two reads.
+fn scan_with(
+    proc: &Path,
+    pgid: u32,
+    mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u32>> {
     let mut members = Vec::new();
     for entry in std::fs::read_dir(proc)? {
         let entry = entry?;
@@ -288,21 +302,19 @@ pub(crate) fn scan_process_group_in(proc: &Path, pgid: u32) -> io::Result<Vec<u3
             continue;
         };
         let stat_path = entry.path().join("stat");
-        let stat = match std::fs::read(&stat_path) {
-            Ok(stat) => stat,
-            Err(e) if process_gone(&e) => continue,
-            Err(e) => {
+        let (state, group) = match read_stat(&stat_path, &mut read)? {
+            Stat::Parsed(state, group) => (state, group),
+            Stat::Gone => continue,
+            Stat::Unrecognized(content) => {
                 return Err(io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", stat_path.display()),
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: unrecognized format: {:?}",
+                        stat_path.display(),
+                        String::from_utf8_lossy(&content)
+                    ),
                 ));
             }
-        };
-        let Some((state, group)) = parse_stat(&stat) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: unrecognized format", stat_path.display()),
-            ));
         };
         if group == pgid && state != b'Z' && state != b'X' {
             members.push(pid);
@@ -310,6 +322,32 @@ pub(crate) fn scan_process_group_in(proc: &Path, pgid: u32) -> io::Result<Vec<u3
     }
     members.sort_unstable();
     Ok(members)
+}
+
+enum Stat {
+    Parsed(u8, u32),
+    Gone,
+    Unrecognized(Vec<u8>),
+}
+
+/// Reads and parses one stat file. A process that is exiting can briefly
+/// give an incomplete line, so a line that cannot be parsed is read again:
+/// the process is then either gone or shows a complete line. Only a line
+/// that stays unrecognized, or a read error other than the process being
+/// gone, is reported.
+fn read_stat(path: &Path, read: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>) -> io::Result<Stat> {
+    let mut last = Vec::new();
+    for _ in 0..STAT_ATTEMPTS {
+        match read(path) {
+            Ok(stat) => match parse_stat(&stat) {
+                Some((state, group)) => return Ok(Stat::Parsed(state, group)),
+                None => last = stat,
+            },
+            Err(e) if process_gone(&e) => return Ok(Stat::Gone),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+    Ok(Stat::Unrecognized(last))
 }
 
 /// True for the errors a `/proc/<pid>` read gives once the process is gone.
@@ -376,6 +414,38 @@ mod tests {
 
         // A missing /proc is an error, never an empty group.
         assert!(scan_process_group_in(&proc.join("missing"), 10).is_err());
+    }
+
+    // SC16: an exiting process may give an incomplete stat line once; it is
+    // read again and then found complete, or gone.
+    #[test]
+    fn sc16_incomplete_stat_line_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc = tmp.path();
+        for pid in ["20", "21"] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+        }
+        let mut reads: std::collections::HashMap<String, usize> = Default::default();
+        let members = scan_with(proc, 20, |path| {
+            let pid = path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let n = reads.entry(pid.clone()).or_default();
+            *n += 1;
+            match (pid.as_str(), *n) {
+                (_, 1) => Ok(Vec::new()),
+                ("20", _) => Ok(b"20 (cc1) R 1 20 20 0".to_vec()),
+                _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            }
+        })
+        .unwrap();
+        assert_eq!(members, vec![20]);
+        assert_eq!(reads["20"], 2);
+        assert_eq!(reads["21"], 2);
     }
 
     #[test]

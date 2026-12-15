@@ -7,6 +7,7 @@
 compile_error!("BuildLoom supports Linux only");
 
 pub mod build;
+pub mod clean;
 pub mod decide;
 pub mod exec;
 pub mod explain;

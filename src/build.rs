@@ -169,11 +169,12 @@ pub fn run(dir: &Path, request: &BuildRequest) -> Result<i32, BuildError> {
         output_ids: &output_ids,
         tools: &tools,
     };
+    let started = std::time::Instant::now();
     let report = execute(&plan, &env, &mut store, jobs, request)?;
     for error in &report.errors {
         let _ = writeln!(std::io::stderr(), "error: {error}");
     }
-    print_summary(&plan, &report);
+    print_summary(&plan, &report, started.elapsed());
     Ok(report.exit_code())
 }
 
@@ -369,7 +370,7 @@ fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-fn print_summary(plan: &BuildPlan, report: &BuildReport) {
+fn print_summary(plan: &BuildPlan, report: &BuildReport, elapsed: Duration) {
     let failed = report.count(|s| matches!(s, ActionStatus::Failed(_)));
     let skipped = report.count(|s| matches!(s, ActionStatus::Skipped));
     let not_started = report.count(|s| matches!(s, ActionStatus::NotStarted));
@@ -403,6 +404,7 @@ fn print_summary(plan: &BuildPlan, report: &BuildReport) {
         }
         format!("{verdict}: {}", parts.join(", "))
     };
+    let _ = write!(line, " in {}", seconds(elapsed));
     if !report.succeeded() {
         let names: Vec<&str> = report
             .statuses

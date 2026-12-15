@@ -22,7 +22,8 @@
 | Execution | `tests/build.rs` | `buildloom build` against real processes: supervision, scheduling, failure policy, interrupts, locking, output checks |
 | Coordinator protocol | `src/scheduler/mod.rs` | The coordinator against a gated worker and a fake ledger: write order, completion boundary, failure injection |
 | Incremental state, explain | `tests/incremental.rs` | Rebuild decisions, early cutoff, records and outcomes (through the independent reader), the commit protocol, `explain`, `inspect` |
-| End-to-end, differential | (added with the example workspace) | Incremental vs. clean builds at the same path; `-j1` vs. `-jN` |
+| Clean | `tests/clean.rs` | `clean` with and without targets, `--deps`, `--state`, `-n`; foreign files, refusals, the lock |
+| End-to-end, differential | `tests/example.rs` | The example C workspace in `examples/calc` with the host's `cc` and `ar`: clean and unchanged rebuilds, selective recompilation, identical generator output, failure and recovery, `-j1` vs. `-jN`, incremental vs. clean builds at the same path |
 
 ## Regression catalogue
 
@@ -77,7 +78,7 @@ Notes on how these are checked:
 | SC13 | A bare command whose `PATH` passes through a workspace directory (empty, relative or absolute entry, or an external entry that is a symlink into the workspace); an absolute `argv[0]` inside the workspace, directly or through a symlink | Refused at pre-flight (`PathEntryInWorkspace`, `ToolInsideWorkspace`); nothing runs. An entry after the match is harmless |
 | SC14 | Coordinator with a gated worker: an action's verified success is released after an interrupt was processed, and, separately, before it | After: `Cancelled`, outputs discarded, exit 130. Before: `Succeeded`, and only the sibling still running is cancelled |
 | SC15 | An infrastructure failure (`Unkillable`) while a sibling runs with `-k`; a log write error alongside a non-zero exit | The build aborts: the sibling's later success is cancelled and discarded, nothing new starts, exit 1. The log error is reported and aborts even though the command also failed |
-| SC16 | `/proc` scanning over a synthetic directory: a vanished entry, an unreadable `stat`, an unparsable `stat`, a missing `/proc` | Only the vanished entry is skipped; the others fail the scan |
+| SC16 | `/proc` scanning over a synthetic directory: a vanished entry, an unreadable `stat`, an unparsable `stat`, a missing `/proc`; and a reader that first returns an incomplete line, then a complete one or "process gone" | Only the vanished entry is skipped; the others fail the scan. An incomplete line is read again: the process is then counted, or skipped as gone. Only a line that stays unrecognized fails the scan |
 | SC17 | `pidfd_open` fails after the spawn (injected) | The returned process is killed and supervised to completion: leader reaped, group empty |
 
 ### Filesystem contract
@@ -135,6 +136,36 @@ Notes on how these are checked:
 | IS20 | Coordinator: an evaluation completes after a failure has been processed (stop on failure) | The action does not execute; its outcome is `not_started` |
 | IS21 | A stamped action with a record becomes always-run (`stamp = false`, no outputs) | It runs, and its old record is gone afterwards |
 | IS22 | A tool reached through a non-UTF-8 directory (via `PATH` or an absolute path); an external tool rewritten after it was hashed | Resolution refuses the first (`NonUtf8Path`). The tool cache re-stats before reusing an observation and hashes the changed tool again |
+
+### Clean
+
+| ID | Setup | Expected |
+|---|---|---|
+| CL1 | `clean` after a build, with a foreign file in the output root | Every declared output, every record and the last-build table are gone; empty directories are removed but not the output root; the foreign file is listed and kept; the next build runs everything |
+| CL2 | `clean TARGET`, then `clean TARGET --deps` | Only that target's outputs and record go, then its dependencies' too; the other targets stay up to date |
+| CL3 | A built target is removed from the manifest | Its output stays through a targeted `clean`; a full `clean` removes it through `owned_outputs`, and it is not reported as foreign |
+| CL4 | `clean -n`, without state and after a build, with `--state` | Nothing is deleted and `.buildloom` is not created; the would-be deletions are listed |
+| CL5 | `clean --state` with a foreign file in `logs/` | `state.db`, its WAL and SHM files and the logs are gone; `lock` and the foreign file stay; the next build runs everything |
+| CL6 | A directory, and a symlink to a file outside the workspace, at output paths | The directory is left in place (exit 1); the link is removed and its target is untouched |
+| CL7 | `--state` with targets, `--deps` without targets, an unknown target; `clean` during a build | Exit 2 for the usage errors; exit 3 while the build holds the lock, which then finishes normally |
+| CL8 | `state.db` with another schema version | `build` and `clean` exit 2, and the message names `clean --state`; `clean --state` replaces the database and the next build runs everything |
+
+### End-to-end (examples/calc)
+
+Each case runs on a fresh copy of the example. Without `cc` and `ar` the cases print `SKIPPED:` and pass.
+
+| ID | Setup | Expected |
+|---|---|---|
+| E2E1 | Build `all` and `check` from scratch | 20 actions run; all three test suites pass; `calc` evaluates expressions; `opsinfo` prints the generated table; `ldd` resolves `libcore.so` through the rpath |
+| E2E2 | Build again with nothing changed | Nothing runs; the outputs, and their mtimes, are untouched; `explain` reports every action up to date |
+| E2E3 | Edit `app/opsinfo.c`; add a comment to `core.h`; change code in a static-library source | Exactly `opsinfo_o` and `opsinfo`; exactly the six objects that include `core.h`, which come out identical, so nothing is relinked; the archive, the shared library, the programs linked against it and the tests of both libraries |
+| E2E4 | A comment in `schema/ops.def`; a comment in `genops.c`; an operator description | Only `gen_ops`, and `explain --last` reports the skipped consumers; only `genops`, whose binary is identical; `gen_ops` and the consumers of `ops_table.c`, but not the consumers of `ops.h`, which did not change |
+| E2E5 | A syntax error in `eval.c` plus an unrelated library change, with `-k`; then the fix | `core_eval_o` fails with the compiler's message, its dependents are skipped, the unrelated work and its test run; `explain` shows `core_eval_o` without a record; after the fix the outputs equal those of the earlier good build |
+| E2E6 | Build with `-j8 -v`, then `clean` and build with `-j1` | At least two actions start before the first finishes; both builds produce identical files |
+| E2E7 | Four rounds of edits built incrementally with varying `-j`, then `clean --state` and a full build | The incremental and the clean outputs are byte-identical, executable bits included |
+| E2E8 | A code change in `eval.c` only | `calc` is relinked to identical bytes; `check_calc` and `check_core` still run, because they declare `libcore.so` as an input; `check_util` does not |
+| E2E9 | A wrong expectation in `calc_cases.txt`, built twice, then fixed | Both builds fail with the case shown; once fixed, only `check_calc` runs |
+| E2E10 | `clean calc`, build, then `clean` | One file and one record go and only `calc` is rebuilt; the full clean leaves an empty output root and reports nothing foreign |
 
 ### Explain
 

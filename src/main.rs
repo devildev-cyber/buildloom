@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use buildloom::build::{self, BuildError, BuildRequest};
+use buildloom::clean::{self, CleanRequest};
 use buildloom::exec::Timeouts;
 use buildloom::exit_code;
 use buildloom::explain::{self, ExplainRequest};
@@ -28,15 +29,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show the dependency graph of the selected targets.
-    Graph {
-        /// Targets to include with their dependencies (default: workspace.default).
-        targets: Vec<String>,
-        #[arg(long, value_enum, default_value_t = GraphFormat::Text)]
-        format: GraphFormat,
-    },
-    /// Show a target's definition, or list all targets.
-    Inspect { target: Option<String> },
     /// Run the selected targets and their dependencies.
     Build {
         /// Targets to build (default: workspace.default).
@@ -50,8 +42,8 @@ enum Command {
         /// Print each command as it starts, with why it runs.
         #[arg(short = 'v', long)]
         verbose: bool,
-        /// Run these targets even if they are up to date.
-        #[arg(long, value_name = "TARGET", num_args = 1..)]
+        /// Run TARGET even if it is up to date (repeatable).
+        #[arg(long, value_name = "TARGET")]
         force: Vec<String>,
         /// Run every action of the build, even if it is up to date.
         #[arg(long)]
@@ -67,6 +59,35 @@ enum Command {
         /// Show the outcome of each action in the last build instead.
         #[arg(long)]
         last: bool,
+    },
+    /// Show the dependency graph of the selected targets.
+    Graph {
+        /// Targets to include with their dependencies (default: workspace.default).
+        targets: Vec<String>,
+        #[arg(long, value_enum, default_value_t = GraphFormat::Text)]
+        format: GraphFormat,
+    },
+    /// Show a target's definition, record and last outcome, or list all targets.
+    Inspect {
+        /// Target to show (default: list every target and alias).
+        target: Option<String>,
+    },
+    /// Delete outputs and records (all of them, or those of TARGETS).
+    Clean {
+        /// Targets whose outputs and records to delete (default: everything).
+        targets: Vec<String>,
+        /// Also clean every dependency of TARGETS.
+        #[arg(long)]
+        deps: bool,
+        /// Also delete the state database and logs (whole workspace only).
+        #[arg(long)]
+        state: bool,
+        /// Show what would be deleted; delete nothing.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// List every deleted path.
+        #[arg(short = 'v', long)]
+        verbose: bool,
     },
 }
 
@@ -115,6 +136,29 @@ fn main() -> ExitCode {
         };
         return ExitCode::from(code as u8);
     }
+    if let Command::Clean {
+        targets,
+        deps,
+        state,
+        dry_run,
+        verbose,
+    } = cli.command
+    {
+        let request = CleanRequest {
+            targets,
+            deps,
+            state,
+            dry_run,
+            verbose,
+        };
+        return match clean::run(&cli.directory, &request) {
+            Ok((output, code)) => {
+                let _ = std::io::stdout().write_all(output.as_bytes());
+                ExitCode::from(code as u8)
+            }
+            Err(error) => finish(Err(error)),
+        };
+    }
     if let Command::Explain { targets, last } = cli.command {
         let request = ExplainRequest {
             targets,
@@ -162,6 +206,8 @@ fn run(cli: Cli) -> Result<String, BuildError> {
                 .ok_or_else(|| config_error(format!("unknown target {name:?}")))?;
             Ok(definition + &explain::inspect_state(&project, &name)?)
         }
-        Command::Build { .. } | Command::Explain { .. } => unreachable!("handled in main"),
+        Command::Build { .. } | Command::Explain { .. } | Command::Clean { .. } => {
+            unreachable!("handled in main")
+        }
     }
 }

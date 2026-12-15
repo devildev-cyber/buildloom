@@ -7,16 +7,15 @@
 | 1. Foundations | Toolchain pin, `path`, `fsops`, `platform` probes, `statedir`, manifest loading and validation, action graph, `preflight` source checks, `graph`/`inspect` commands (definitions only) | Done |
 | 2. Execution | `ProcessControl` and supervision, termination, log sink, scheduler without persistence (every selected action runs), tool resolution, effective environment, workspace lock, failure and cancellation policy, output clearing, verification and discard, `build` command | Done |
 | 3. Incremental state | Action identity, fingerprints (including the best-effort tool fingerprint), SQLite state and commit protocol, decisions and up-to-date checks, recorded output hashes, mutation detection, `explain`, `--force`/`--force-all`, `-n` | Done |
-| 4. Product surface | `clean`, progress reporting, example C/C++ workspace, end-to-end tests | Planned |
+| 4. Product surface | `clean`, progress reporting, example C/C++ workspace, end-to-end tests | Done |
 | 5. Verification | Differential test suite (incremental vs. clean, `-j1` vs. `-jN`), adversarial test cases, an outside-in test for every invariant | Planned |
 | 6. Release | User documentation (manifest reference, guarantees), dependency vendoring check, packaging | Planned |
 
 Each phase's exit criteria are the regression cases assigned to it in [TESTING.md](TESTING.md).
 
-## Phase 4 notes
+## Phase 5 notes
 
-- **`clean` and `owned_outputs`.** Every output an invalidation commit claims is in `owned_outputs`, including outputs of targets later removed from the manifest; `clean` with no arguments uses it to find them (§14).
-- **Progress reporting.** The coordinator already reports reasons and up-to-date notes through `Reporter`; the terminal format is the place to extend.
+- **Differential suite.** `tests/example.rs` already compares incremental builds with clean builds and `-j1` with `-jN` for a fixed edit sequence. Phase 5 generalizes this to generated edit sequences and graphs.
 
 ## Future work
 

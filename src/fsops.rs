@@ -453,6 +453,60 @@ pub fn remove_empty_dirs(
     Ok(removed)
 }
 
+/// Every entry below directory `rel` that is not a directory, found
+/// without following symlinks or leaving the root's mount, with its kind.
+/// Paths are relative to the workspace root; a name that is not valid
+/// UTF-8 is shown lossily. A missing `rel` gives an empty list. A
+/// subdirectory that cannot be opened (for example a mount point) is listed
+/// as a directory.
+pub fn list_tree(root: &Root, rel: &WorkspacePath) -> Result<Vec<(String, FileKind)>, FsError> {
+    let mut found = Vec::new();
+    if let Some(dir) = open_dir(root, rel, false)? {
+        walk(dir, rel.as_str(), &mut found)?;
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+fn walk(dir: OwnedFd, shown: &str, found: &mut Vec<(String, FileKind)>) -> Result<(), FsError> {
+    let entries = rustix::fs::Dir::read_from(&dir).map_err(|e| io_error(shown, "opendir", e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(shown, "readdir", e))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name = String::from_utf8_lossy(bytes).into_owned();
+        let path = format!("{shown}/{name}");
+        let kind = match std::str::from_utf8(bytes) {
+            Ok(name) => match stat_at(dir.as_fd(), name) {
+                Ok(Some(info)) => info.kind,
+                Ok(None) => continue,
+                Err(e) => return Err(io_error(&path, "statx", e)),
+            },
+            Err(_) => FileKind::from_mode(entry.file_type().as_raw_mode() as u16),
+        };
+        if kind != FileKind::Directory {
+            found.push((path, kind));
+            continue;
+        }
+        let opened = std::str::from_utf8(bytes).ok().and_then(|name| {
+            open_beneath(
+                dir.as_fd(),
+                name,
+                OFlags::DIRECTORY | OFlags::RDONLY,
+                Mode::empty(),
+            )
+            .ok()
+        });
+        match opened {
+            Some(sub) => walk(sub, &path, found)?,
+            None => found.push((path, FileKind::Directory)),
+        }
+    }
+    Ok(())
+}
+
 /// Opens a regular output file for reading, never following symlinks and
 /// never blocking. Returns `None` if the path does not exist; any type
 /// other than a regular file is reported through the returned info with no

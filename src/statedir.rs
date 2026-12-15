@@ -301,6 +301,103 @@ impl StateDir {
         Ok(LogsDir { fd })
     }
 
+    /// Whether a known state file exists (as any kind of entry).
+    pub fn has_file(&self, file: RemovableStateFile) -> Result<bool, StateDirError> {
+        let file = StateFile::from(file);
+        match statx(
+            self.fd(),
+            file.name(),
+            AtFlags::SYMLINK_NOFOLLOW,
+            StatxFlags::TYPE,
+        ) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(StateDirError::Io {
+                path: shown(Some(file)),
+                op: "statx",
+                source: e.into(),
+            }),
+        }
+    }
+
+    /// Removes `logs/<name>.log` files (regular files and symlinks only)
+    /// and then `logs/` itself if it is empty. Returns the removed paths
+    /// and the entries left in place, relative to the workspace root. With
+    /// `dry_run`, nothing is removed and the paths that would be are
+    /// returned.
+    pub fn remove_logs(&self, dry_run: bool) -> Result<(Vec<String>, Vec<String>), StateDirError> {
+        let dir_path = format!("{STATE_DIR_NAME}/{LOGS_DIR_NAME}");
+        let io = |op: &'static str, e: Errno| StateDirError::Io {
+            path: dir_path.clone(),
+            op,
+            source: e.into(),
+        };
+        let fd = match open_beneath(
+            self.fd(),
+            LOGS_DIR_NAME,
+            OFlags::DIRECTORY | OFlags::RDONLY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok((Vec::new(), Vec::new())),
+            Err(e) => {
+                let mut error = map_open_error(self.fd(), LOGS_DIR_NAME, None, e);
+                rename_path(&mut error, dir_path);
+                return Err(error);
+            }
+        };
+        let mut removed = Vec::new();
+        let mut left = Vec::new();
+        let entries = rustix::fs::Dir::read_from(&fd).map_err(|e| io("opendir", e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| io("readdir", e))?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let shown = format!("{dir_path}/{}", String::from_utf8_lossy(bytes));
+            let name = match std::str::from_utf8(bytes) {
+                Ok(name) if name.len() > 4 && name.ends_with(".log") => name,
+                _ => {
+                    left.push(shown);
+                    continue;
+                }
+            };
+            let kind = match statx(
+                fd.as_fd(),
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+                StatxFlags::TYPE,
+            ) {
+                Ok(st) => crate::fsops::kind_of_mode(st.stx_mode),
+                Err(Errno::NOENT) => continue,
+                Err(e) => return Err(io("statx", e)),
+            };
+            if !matches!(kind, FileKind::Regular | FileKind::Symlink) {
+                left.push(shown);
+                continue;
+            }
+            if dry_run {
+                removed.push(shown);
+                continue;
+            }
+            match unlinkat(fd.as_fd(), name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => removed.push(shown),
+                Err(e) => return Err(io("unlink", e)),
+            }
+        }
+        drop(fd);
+        if !dry_run {
+            match unlinkat(self.fd(), LOGS_DIR_NAME, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST) => {}
+                Err(e) => return Err(io("rmdir", e)),
+            }
+        }
+        removed.sort();
+        left.sort();
+        Ok((removed, left))
+    }
+
     /// Removes a known state file if it exists. Symlinks and other
     /// non-regular entries are refused and left in place.
     pub fn remove_file(&self, file: RemovableStateFile) -> Result<bool, StateDirError> {

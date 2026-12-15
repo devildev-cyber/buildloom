@@ -63,7 +63,7 @@ pub enum StoreError {
     #[error("{STATE_DIR_NAME}/state.db: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(
-        "{STATE_DIR_NAME}/state.db has schema version {found}; this BuildLoom uses version {SCHEMA_VERSION}. Remove {STATE_DIR_NAME}/state.db and its -wal and -shm files to start over"
+        "{STATE_DIR_NAME}/state.db has schema version {found}; this BuildLoom uses version {SCHEMA_VERSION}. Run `buildloom clean --state` to start over"
     )]
     SchemaVersion { found: i32 },
     #[error("{STATE_DIR_NAME}/state.db: replaced while it was being opened")]
@@ -103,6 +103,8 @@ pub enum Access {
     ReadWrite,
     /// `explain` and `inspect`: never written.
     ReadOnly,
+    /// `clean`: read-write, but a missing database is not created.
+    Update,
 }
 
 pub struct Store {
@@ -154,13 +156,13 @@ impl Store {
             .join(STATE_DIR_NAME)
             .join(StateFile::Database.name());
         let flags = match access {
-            Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            Access::ReadWrite | Access::Update => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
         } | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        if access == Access::ReadWrite {
+        if access != Access::ReadOnly {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "FULL")?;
         }
@@ -187,7 +189,7 @@ impl Store {
                 tx.commit()?;
             }
             // An empty database that no build has initialized yet.
-            (0, Access::ReadOnly) if store.is_empty()? => return Ok(None),
+            (0, Access::ReadOnly | Access::Update) if store.is_empty()? => return Ok(None),
             (found, _) => return Err(StoreError::SchemaVersion { found }),
         }
         Ok(Some(store))
@@ -381,6 +383,59 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         set_outcome(&tx, action, outcome, reasons, exit_status, signal)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The actions that have a record.
+    pub fn record_ids(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT action_id FROM records ORDER BY action_id")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Deletes the records and last-build outcomes of `actions`, in one
+    /// transaction.
+    pub fn delete_records(&mut self, actions: &[String]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for action in actions {
+            tx.execute("DELETE FROM records WHERE action_id = ?1", [action])?;
+            tx.execute("DELETE FROM last_build WHERE action_id = ?1", [action])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes every record and every last-build outcome.
+    pub fn delete_all_records(&mut self) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM records", [])?;
+        tx.execute("DELETE FROM last_build", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every path in `owned_outputs`, with the action that claimed it.
+    pub fn owned_outputs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, action_id FROM owned_outputs ORDER BY path")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes `paths` from `owned_outputs`, in one transaction.
+    pub fn forget_owned(&mut self, paths: &[String]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for path in paths {
+            tx.execute("DELETE FROM owned_outputs WHERE path = ?1", [path])?;
+        }
         tx.commit()?;
         Ok(())
     }

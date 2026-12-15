@@ -1,0 +1,16 @@
+# Binary operators of the calculator.
+#
+# Each line defines one operator:
+#
+#   name  symbol  precedence  associativity  description
+#
+# `genops` turns this file into build/gen/ops.h and build/gen/ops_table.c.
+# Every operator NAME needs a function core_op_NAME in libcore/src/ops.c.
+# Comments and layout do not affect the generated files.
+
+add  +  1  left   addition
+sub  -  1  left   subtraction
+mul  *  2  left   multiplication
+div  /  2  left   division
+mod  %  2  left   remainder of truncated division
+pow  ^  3  right  exponentiation

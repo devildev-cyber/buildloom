@@ -12,21 +12,123 @@ produces byte-identical output, downstream actions are not rebuilt.
 
 ## Status
 
-BuildLoom is under active development. It validates manifests in full,
-builds the action graph, checks the workspace against its filesystem safety
-rules, executes builds with process supervision, and records every
-successful action so that later builds run only what changed. `clean` is in
-progress. See [docs/ROADMAP.md](docs/ROADMAP.md).
+BuildLoom validates manifests, checks the workspace against its filesystem
+safety rules, runs builds in parallel under process supervision, records
+every successful action, and on later builds runs only what a change
+affects. `explain` says why each action would run; `clean` removes what
+builds produced. [examples/calc](examples/calc) is a complete C workspace
+built with it. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
-| Command | Status |
+## Requirements
+
+- Linux 5.8 or later, with the workspace on a local, case-sensitive filesystem
+- The Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it automatically)
+- For the example: `cc` and `ar` (GCC and binutils)
+
+## Installing
+
+```console
+$ cargo install --path .          # installs `buildloom` into ~/.cargo/bin
+```
+
+Or run it from the repository with `cargo run --release -- <command>`. A
+source archive made by `scripts/package-source.sh` contains every
+dependency and builds offline.
+
+## Quick start
+
+```console
+$ cd examples/calc
+$ buildloom build -j8                  # default targets: libraries and programs
+[1/17] ok        calc_o (0.07s)
+…
+[17/17] ok        test_core (0.18s)
+build succeeded: 17 actions run, 0 up to date in 0.53s
+$ buildloom build check                # the tests
+…
+check_calc: 15 cases, 0 failed
+build succeeded: 3 actions run, 15 up to date in 0.06s
+$ buildloom build all check
+build succeeded: 0 actions run, 20 up to date in 0.01s
+$ echo '# a comment' >> schema/ops.def
+$ buildloom explain core_ops_o
+genops: up to date
+gen_ops: will run
+  because: source changed: schema/ops.def
+core_ops_o: may run
+  pending: build/gen/ops.h from gen_ops (currently matches this action's record), which may run first
+3 actions: 1 up to date, 1 will run, 1 may run
+$ buildloom build all check
+[11/20] ok        gen_ops (0.03s)
+build succeeded: 1 action run, 19 up to date in 0.05s
+```
+
+The generator ran again, produced identical files, and nothing downstream
+was rebuilt. [examples/calc/README.md](examples/calc/README.md) walks
+through more changes.
+
+## Manifest
+
+```toml
+[workspace]
+manifest_version = 1
+output_roots = ["build"]        # every output lives under one of these
+default = ["all"]               # targets built when none are named
+pass_env = ["PATH"]             # variables passed through from BuildLoom's environment
+
+[env]                           # fixed variables for every action
+LC_ALL = "C"
+
+[rules.cc]                      # {inputs} and {outputs} are replaced by the target's lists
+command = ["cc", "-O2", "-Iinclude", "-Ibuild/gen", "-c", "{inputs}", "-o", "{outputs}"]
+
+[targets.gen_ops]               # a target with its own command (no shell, no placeholders)
+command = ["build/tools/genops", "schema/ops.def", "build/gen/ops.h"]
+inputs = ["build/tools/genops", "schema/ops.def"]
+outputs = ["build/gen/ops.h"]
+
+[targets.ops_o]
+rule = "cc"
+inputs = ["src/ops.c"]                                  # substituted for {inputs}
+implicit_inputs = ["include/core.h", "build/gen/ops.h"] # tracked, not substituted
+outputs = ["build/obj/ops.o"]
+
+[targets.check_ops]             # no outputs: runs on every build...
+command = ["build/bin/test_ops"]
+inputs = ["build/bin/test_ops"]
+outputs = []
+stamp = true                    # ...unless stamped: then only when its inputs change
+
+[targets.all]
+alias = ["ops_o"]
+```
+
+- Every input that lies under an output root must be the output of exactly
+  one target; that is how dependencies are found. `after = ["target"]` adds
+  an ordering without a data dependency.
+- Header dependencies are not discovered: declare the headers a source
+  includes in `implicit_inputs`.
+- A program in the workspace is run by its workspace path and must be a
+  declared input; commands found through `PATH` must lie outside the
+  workspace.
+
+The full rules are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4 and §5.
+
+## Commands
+
+| Command | |
 |---|---|
-| `buildloom build [TARGETS…] [-j N] [-k] [-v] [--force TARGET…] [--force-all] [-n]` | Available |
-| `buildloom explain [TARGETS…] [--last]` | Available |
-| `buildloom graph [TARGETS…] [--format text\|dot]` | Available |
-| `buildloom inspect [TARGET]` | Available |
-| `buildloom clean` | In development |
+| `build [TARGETS…] [-j N] [-k] [-v] [--force TARGET]… [--force-all] [-n]` | Run what the targets need. `-k` keeps going after a failure, `-v` shows each command and why it runs, `-n` shows what would run |
+| `explain [TARGETS…] [--last]` | For each action: up to date, will run (and why), may run (and which generated inputs it waits for), or blocked. `--last` shows what the last build did |
+| `graph [TARGETS…] [--format text\|dot]` | The dependency graph |
+| `inspect [TARGET]` | A target's definition, its record and its last outcome; without a target, the list of targets |
+| `clean [TARGETS…] [--deps] [--state] [-n] [-v]` | Delete outputs and records (all, or those of the targets). `--state` also deletes the state database and logs |
 
-### When an action runs
+All commands take `-C DIR` to name the workspace root. Exit codes: 0
+success, 1 build failure, 2 configuration or usage error, 3 workspace busy,
+130 interrupted (SIGINT), 143 terminated (SIGTERM).
+
+## When an action runs
 
 An action runs when at least one of these holds; `build -v` and `explain`
 name every reason that applies:
@@ -48,7 +150,11 @@ does not make its consumers run. `explain` shows such inputs as *pending*
 while their producer will or may still run, together with how the file on
 disk compares with the consumer's record.
 
-### How `build` runs actions
+Not tracked: files an action reads without declaring them (undeclared
+headers, the compiler's own libraries and helpers). After a toolchain
+upgrade, run `buildloom build --force-all`.
+
+## How `build` runs actions
 
 - Every source input is checked before anything runs, and every
   `argv[0]` is resolved; all problems are reported together.
@@ -69,62 +175,7 @@ disk compares with the consumer's record.
 - After the first failure no new actions start (`-k` keeps going with
   actions that do not depend on the failure). Ctrl-C terminates running
   actions; a second Ctrl-C kills them immediately.
-- Only one `build` runs per workspace at a time.
-
-Exit codes: 0 success, 1 build failure, 2 configuration or usage error,
-3 workspace busy, 130 interrupted (SIGINT), 143 terminated (SIGTERM).
-
-## Requirements
-
-- Linux 5.8 or later, with the workspace on a local, case-sensitive filesystem
-- The Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it automatically)
-
-## Example
-
-```toml
-[workspace]
-manifest_version = 1
-output_roots = ["build"]
-default = ["all"]
-pass_env = ["PATH"]
-
-[rules.cc]
-command = ["cc", "-O2", "-Iinclude", "-Ibuild/gen", "-c", "{inputs}", "-o", "{outputs}"]
-
-[targets.gen_ops]
-command = ["sh", "tools/gen_ops.sh", "schema/ops.def", "build/gen/ops.h"]
-inputs = ["tools/gen_ops.sh", "schema/ops.def"]
-outputs = ["build/gen/ops.h"]
-
-[targets.ops_o]
-rule = "cc"
-inputs = ["src/ops.c"]
-implicit_inputs = ["include/core.h", "build/gen/ops.h"]
-outputs = ["build/obj/ops.o"]
-
-[targets.all]
-alias = ["ops_o"]
-```
-
-```console
-$ buildloom graph
-gen_ops
-ops_o
-  <- gen_ops  (input build/gen/ops.h)
-$ buildloom build -j4
-[1/2] ok        gen_ops (0.01s)
-[2/2] ok        ops_o (0.12s)
-build succeeded: 2 actions run, 0 up to date
-$ buildloom build
-build succeeded: 0 actions run, 2 up to date
-$ echo '# comment' >> schema/ops.def
-$ buildloom explain
-gen_ops: will run
-  because: source changed: schema/ops.def
-ops_o: may run
-  pending: build/gen/ops.h from gen_ops (currently matches this action's record), which may run first
-2 actions: 1 will run, 1 may run
-```
+- Only one `build` or `clean` runs per workspace at a time.
 
 ## Development
 
@@ -134,8 +185,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
+The end-to-end tests build `examples/calc` with the host's `cc` and `ar`;
+without them they print `SKIPPED:` and pass.
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md): design, guarantees, filesystem contract and invariants
 - [Testing](docs/TESTING.md): test strategy and the regression catalogue
 - [Roadmap](docs/ROADMAP.md)
+- [Example workspace](examples/calc/README.md)

@@ -1,0 +1,179 @@
+# A small C workspace: an expression calculator.
+#
+#   schema/ops.def --genops--> build/gen/ops.h, build/gen/ops_table.c
+#   libutil (static)  <- number scanning and formatting
+#   libcore (shared)  <- evaluator + generated operator table, bundles libutil
+#   calc, opsinfo     <- executables linked against libcore.so
+#   check_*           <- stamped test actions
+#
+# Header dependencies are declared by hand in implicit_inputs.
+
+[workspace]
+manifest_version = 1
+output_roots = ["build"]
+default = ["all"]
+pass_env = ["PATH"]
+
+[env]
+LC_ALL = "C"
+
+# Objects for libraries and executables. -fPIC because libutil and libcore
+# objects end up in a shared library.
+[rules.cc]
+command = ["cc", "-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror",
+           "-Ilibutil/include", "-Ilibcore/include", "-Ibuild/gen",
+           "-c", "{inputs}", "-o", "{outputs}"]
+
+# Build tools that run during the build: compiled and linked in one step.
+[rules.tool]
+command = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", "{outputs}", "{inputs}"]
+
+# D: deterministic archives (no timestamps, uids or modes).
+[rules.archive]
+command = ["ar", "rcsD", "{outputs}", "{inputs}"]
+
+[rules.shared_lib]
+command = ["cc", "-shared", "-Wl,-soname,libcore.so", "-o", "{outputs}", "{inputs}", "-lm"]
+
+# Executables find libcore.so in ../lib relative to themselves.
+[rules.executable]
+command = ["cc", "-o", "{outputs}", "{inputs}", "-Wl,-rpath,$ORIGIN/../lib"]
+
+# ---------------------------------------------------------------- code generation
+
+[targets.genops]
+rule = "tool"
+inputs = ["tools/genops/genops.c"]
+outputs = ["build/tools/genops"]
+
+[targets.gen_ops]
+command = ["build/tools/genops", "schema/ops.def", "build/gen/ops.h", "build/gen/ops_table.c"]
+inputs = ["build/tools/genops", "schema/ops.def"]
+outputs = ["build/gen/ops.h", "build/gen/ops_table.c"]
+
+# ---------------------------------------------------------------- libutil.a
+
+[targets.util_numscan_o]
+rule = "cc"
+inputs = ["libutil/src/numscan.c"]
+implicit_inputs = ["libutil/include/util.h"]
+outputs = ["build/obj/util/numscan.o"]
+
+[targets.util_numfmt_o]
+rule = "cc"
+inputs = ["libutil/src/numfmt.c"]
+implicit_inputs = ["libutil/include/util.h"]
+outputs = ["build/obj/util/numfmt.o"]
+
+[targets.libutil]
+rule = "archive"
+inputs = ["build/obj/util/numscan.o", "build/obj/util/numfmt.o"]
+outputs = ["build/lib/libutil.a"]
+
+# ---------------------------------------------------------------- libcore.so
+
+[targets.core_eval_o]
+rule = "cc"
+inputs = ["libcore/src/eval.c"]
+implicit_inputs = ["libcore/include/core.h", "libutil/include/util.h"]
+outputs = ["build/obj/core/eval.o"]
+
+[targets.core_ops_o]
+rule = "cc"
+inputs = ["libcore/src/ops.c"]
+implicit_inputs = ["libcore/include/core.h", "build/gen/ops.h"]
+outputs = ["build/obj/core/ops.o"]
+
+[targets.core_ops_table_o]
+rule = "cc"
+inputs = ["build/gen/ops_table.c"]
+implicit_inputs = ["libcore/include/core.h", "build/gen/ops.h"]
+outputs = ["build/obj/core/ops_table.o"]
+
+[targets.libcore]
+rule = "shared_lib"
+inputs = ["build/obj/core/eval.o", "build/obj/core/ops.o", "build/obj/core/ops_table.o",
+          "build/lib/libutil.a"]
+outputs = ["build/lib/libcore.so"]
+
+# ---------------------------------------------------------------- executables
+
+[targets.calc_o]
+rule = "cc"
+inputs = ["app/calc.c"]
+implicit_inputs = ["libcore/include/core.h"]
+outputs = ["build/obj/app/calc.o"]
+
+[targets.calc]
+rule = "executable"
+inputs = ["build/obj/app/calc.o", "build/lib/libcore.so"]
+outputs = ["build/bin/calc"]
+
+[targets.opsinfo_o]
+rule = "cc"
+inputs = ["app/opsinfo.c"]
+implicit_inputs = ["libcore/include/core.h", "build/gen/ops.h"]
+outputs = ["build/obj/app/opsinfo.o"]
+
+[targets.opsinfo]
+rule = "executable"
+inputs = ["build/obj/app/opsinfo.o", "build/lib/libcore.so"]
+outputs = ["build/bin/opsinfo"]
+
+# ---------------------------------------------------------------- tests
+
+[targets.test_util_o]
+rule = "cc"
+inputs = ["tests/test_util.c"]
+implicit_inputs = ["tests/check.h", "libutil/include/util.h"]
+outputs = ["build/obj/tests/test_util.o"]
+
+[targets.test_util]
+rule = "executable"
+inputs = ["build/obj/tests/test_util.o", "build/lib/libutil.a"]
+outputs = ["build/bin/test_util"]
+
+[targets.test_core_o]
+rule = "cc"
+inputs = ["tests/test_core.c"]
+implicit_inputs = ["tests/check.h", "libcore/include/core.h"]
+outputs = ["build/obj/tests/test_core.o"]
+
+[targets.test_core]
+rule = "executable"
+inputs = ["build/obj/tests/test_core.o", "build/lib/libcore.so"]
+outputs = ["build/bin/test_core"]
+
+# Test runs produce no files. `stamp = true` records a successful run, so a
+# test runs again only when something it depends on changes. A test binary
+# loads libcore.so at run time, and a change to the library alone may leave
+# the relinked binary byte-identical, so the library is declared as an input
+# of every test that loads it.
+
+[targets.check_util]
+command = ["build/bin/test_util"]
+inputs = ["build/bin/test_util"]
+outputs = []
+stamp = true
+
+[targets.check_core]
+command = ["build/bin/test_core"]
+inputs = ["build/bin/test_core"]
+implicit_inputs = ["build/lib/libcore.so"]
+outputs = []
+stamp = true
+
+[targets.check_calc]
+command = ["sh", "tests/run_calc.sh", "build/bin/calc", "tests/calc_cases.txt"]
+inputs = ["tests/run_calc.sh", "tests/calc_cases.txt", "build/bin/calc"]
+implicit_inputs = ["build/lib/libcore.so"]
+outputs = []
+stamp = true
+
+# ---------------------------------------------------------------- aliases
+
+[targets.all]
+alias = ["calc", "opsinfo", "test_util", "test_core"]
+
+[targets.check]
+alias = ["check_util", "check_core", "check_calc"]
