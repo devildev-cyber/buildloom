@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Incremental build execution engine for multi-component C/C++ workspaces"
+license = "MIT"
 publish = false
 
 [[bin]]

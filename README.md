@@ -194,3 +194,8 @@ without them they print `SKIPPED:` and pass.
 - [Testing](docs/TESTING.md): test strategy and the regression catalogue
 - [Roadmap](docs/ROADMAP.md)
 - [Example workspace](examples/calc/README.md)
+
+## License
+
+BuildLoom is released under the [MIT License](LICENSE). Each crate under
+`vendor/` in a source archive keeps its own licence.
